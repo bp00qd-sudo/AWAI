@@ -23,7 +23,8 @@ jobs:
       - name: Load the pinned MNN GGUF and generate an offline answer
         run: |
           python models/fetch.py mnn
-          python benchmarks/evaluate.py run benchmarks/smoke.jsonl --smoke --tools --knowledge \
+          python knowledge/build.py knowledge/cards.tsv knowledge/awai.sqlite --core build/host/core/libawaicore.so
+          python benchmarks/evaluate.py run benchmarks/smoke.jsonl --smoke --tools --knowledge --index knowledge/awai.sqlite \
             --engine build/host/libawaihost.so --core build/host/core/libawaicore.so \
             --model build/models/MNN-Pocket-0.3B-Instruct-Q4_1.gguf --out build/smoke
           python benchmarks/evaluate.py report benchmarks/smoke.jsonl --out build/smoke

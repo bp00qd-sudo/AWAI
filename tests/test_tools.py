@@ -44,9 +44,10 @@ class LanServerTests(unittest.TestCase):
         self.assertEqual(lan.generate(reference), reference)
         for size, manifest in lan.manifests(reference).items():
             self.assertEqual(manifest['sha256'], lan.TEST_DIGEST)
+            self.assertEqual(manifest['chunk_size'],size or 50_000_000)
             hashes = []
             with reference.open('rb') as stream:
-                while data := stream.read(size):
+                while data := stream.read(manifest['chunk_size']):
                     hashes.append(hashlib.sha256(data).hexdigest())
             self.assertEqual(manifest['chunks'], hashes)
             self.assertEqual(len(hashes), 2 if size == 32 * lan.MIB else 1)
@@ -59,6 +60,7 @@ class LanServerTests(unittest.TestCase):
 
     def test_manifest_and_head(self):
         checksum = hashlib.sha256(self.body).hexdigest()
+        self.assertEqual(json.loads(self.fetch('/manifest.json?chunk_size=0')[2])['chunk_size'],len(self.body))
         for width in (32 * lan.MIB, 64 * lan.MIB):
             status, _, data = self.fetch(f'/manifest.json?chunk_size={width}')
             self.assertEqual(status, 200)

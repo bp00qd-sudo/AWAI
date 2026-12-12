@@ -57,7 +57,7 @@ class DataChecks(unittest.TestCase):
             dp.distill([row()], path, 10, .1, 1)
             ask.assert_not_called()
             self.assertFalse(path.exists())
-            for count, reserve, budget in [(1, 2, 1), (0, 1, 1), (1, 1, 101), (1, -1, 1)]:
+            for count, reserve, budget in [(1, 2, 1), (0, 1, 1), (1, 1, float("inf")), (1, -1, 1)]:
                 with self.assertRaises(ValueError):
                     dp.distill([row()], path, count, reserve, budget, True)
             ask.assert_not_called()

@@ -34,6 +34,8 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(grade(row, dict(status="timeout", answer="3.2 N")),0)
 
     def test_choice(self):
+        for answer, expected in (("A.7",1),("A.8",0),("A.7 B.8",0),("B.8",0)):
+            self.assertEqual(grade(EXAMPLES[-1],dict(status="complete",answer=answer)),expected)
         row = {"kind":"choice","answer":"AB"}
         for answer, expected in (("B、A",1),("AA",0),("A或B",0),("答案：AB",1)):
             self.assertEqual(grade(row, dict(status="complete", answer=answer)),expected)

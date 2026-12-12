@@ -120,6 +120,14 @@ def grade(r, result):
     value = unicodedata.normalize("NFKC", result["answer"]).strip().rstrip("。")
     value = re.sub(r"^答案\s*[:：]\s*", "", value).strip()
     if r["kind"] == "choice":
+        # Accept a copied label and its exact option text, but never arbitrary
+        # explanations, contradictory answers or a second option.
+        match = re.fullmatch(r"([A-H])[.、:]\s*(.+)", value)
+        if match:
+            question = unicodedata.normalize("NFKC", r.get("question", ""))
+            options = re.findall(r"(?:^|[\s。?])([A-H])[.、:]\s*(.+?)(?=\s+[A-H][.、:]|$)", question, re.S)
+            if (match[1], match[2]) in options:
+                value = match[1]
         value = re.sub(r"[,、\s]", "", value.upper())
         return int(sorted(value) == sorted(r["answer"]))
     if result.get("tool") in ("arithmetic", "linear", "product", "quotient", "energy", "velocity", "molar_mass"):
@@ -174,6 +182,9 @@ def run(args, items, config):
     args.out.mkdir(parents=True, exist_ok=False)
     core = Core(args.core) if args.core else None
     require(core or not (args.tools or args.knowledge), "启用工具或知识库需要 --core")
+    if args.index:
+        require(core and args.knowledge, "--index 需与 --knowledge 和 --core 一起使用")
+        config["knowledge_metadata"] = core.open_index(args.index)
     start = time.monotonic()
     engine = Engine(args, family) if args.engine else None
     config["load_ms"] = (time.monotonic()-start)*1000
@@ -243,7 +254,7 @@ def main():
         for field in ("train","dev"):
             p.add_argument("--"+field,type=Path)
     p.add_argument("--out",type=Path,required=True)
-    for field in ("core","engine","model"):
+    for field in ("core","engine","model","index"):
         p.add_argument("--"+field,type=Path)
     for field in ("tools","knowledge","deep"):
         p.add_argument("--"+field,action="store_true")

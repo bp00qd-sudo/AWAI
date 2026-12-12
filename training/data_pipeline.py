@@ -137,7 +137,7 @@ def ask(row, model, base, key):
 
 
 def distill(rows, path, limit, reserve, budget, execute=False):
-    if limit < 1 or not (0 < reserve <= budget <= 100) or min(len(rows), limit) * reserve > budget:
+    if limit < 1 or not (0 <= reserve <= budget and math.isfinite(budget)) or min(len(rows), limit) * reserve > budget:
         raise ValueError("调用预算超限，请降低条数或重新核对价格")
     batch = rows[:limit]
     print(f"拟请求 {len(batch)} 次，按手填单次预留估计共 {len(batch) * reserve:.2f} 元")

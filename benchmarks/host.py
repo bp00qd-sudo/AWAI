@@ -26,6 +26,18 @@ class Core:
         self.solve = bind(self.lib, "awai_solve", P, S, S)
         self.search = bind(self.lib, "awai_search", P, S, S)
 
+    def open_index(self, path):
+        value = bind(self.lib, "awai_open_knowledge", P, S)(str(path.resolve()).encode())
+        if not value:
+            raise RuntimeError("Could not open knowledge index")
+        try:
+            info = json.loads(c.string_at(value))
+            if not info.get("ok"):
+                raise ValueError("Invalid knowledge index")
+            return info
+        finally:
+            self.free(value)
+
     def call(self, fn, subject, question):
         value = fn(subject.encode(), question.encode())
         if not value:
