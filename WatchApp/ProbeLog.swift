@@ -26,7 +26,7 @@ final class ProbeLog: @unchecked Sendable {
                     unfinished.remove(item)
                 }
             }
-            for item in unfinished.sorted() {
+            for item in unfinished.sorted() where !["P6","P7"].contains(item) {
                 append(item, "interrupted_unexplained", ["reason":"app restarted"])
             }
         }

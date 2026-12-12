@@ -17,7 +17,7 @@ def verify(path, required=(), benchmark=False):
             issues.append('SHA-256 mismatch')
         if len(expected) > 1 and expected[1].lstrip('*') != path.name:
             issues.append('digest file names a different export')
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         return {'file': path.name, 'ok': False, 'issues': [str(e)]}
     states, complete, ordered = {}, set(), []
     run = None
@@ -33,7 +33,7 @@ def verify(path, required=(), benchmark=False):
                 run = who
             if who != run or not (path.stem == who or path.stem.startswith(who + '_')):
                 issues.append(f'line {n}: run ID mismatch')
-            if obj.get('seq') != n:
+            if type(obj.get('seq')) is not int or obj['seq'] != n:
                 issues.append(f'line {n}: missing, repeated or reordered event')
             if status == 'started':
                 if item in states:
@@ -51,10 +51,11 @@ def verify(path, required=(), benchmark=False):
                     ordered.append(obj)
             # Intermediate events may be repeated or arrive between started and
             # the terminal record. They remain in the same item lifecycle.
-            elif status not in (
-                'sample', 'event', 'observing', 'checkpoint', 'progress', 'paused',
-                'received', 'queued', 'metrics', 'verified', 'retry',
-            ):
+            elif item in ('P6', 'P7') and status in ('received', 'queued', 'metrics', 'verified', 'retry'):
+                # Metrics may arrive after completion, depending on URLSession scheduling.
+                if item not in states and status != 'metrics':
+                    issues.append(f'line {n}: {status} outside active transfer {item}')
+            elif status not in ('sample', 'event', 'observing', 'checkpoint', 'progress', 'paused'):
                 issues.append(f'line {n}: unknown status {status}')
         except (ValueError, KeyError, TypeError) as e:
             issues.append(f'line {n}: {e}')
@@ -69,12 +70,17 @@ def verify(path, required=(), benchmark=False):
         if [x['item_id'] for x in ordered] != [f'Q{i:02d}' for i in range(1,41)]:
             issues.append('expected exactly Q01 through Q40 in order')
         seconds = []
-        for row in ordered:
+        for i, row in enumerate(ordered, 1):
             details = row.get('details', {})
+            if not isinstance(details, dict) or type(details.get('short')) is not bool:
+                issues.append(f"{row['item_id']}: missing timing group")
+                continue
+            if i <= 10 and not details['short']:
+                issues.append(f"{row['item_id']}: expected cold short question")
             if details.get('short') is True:
                 duration = details.get('seconds')
-                seconds.append(duration if row['status']=='completed' and details.get('complete')
-                               and isinstance(duration, (int,float)) and duration > 0 else math.inf)
+                seconds.append(duration if row['status']=='completed' and details.get('complete') is True
+                               and type(duration) in (int, float) and 0 < duration < math.inf else math.inf)
         p90 = sorted(seconds)[26] if len(seconds) == 30 else math.inf
         report['short_p90_seconds'] = p90 if math.isfinite(p90) else None
         if p90 > 20:

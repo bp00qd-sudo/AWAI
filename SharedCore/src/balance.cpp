@@ -166,3 +166,31 @@ Solution balance(const string &s) {
         return {"balance",out+"。已核对各元素原子数守恒。"};
     } catch (const Reject &) { return {}; }
 }
+
+Solution molarMass(const string &formula) {
+    try {
+        // Tenths of a gram per mole, using common rounded school values.
+        static const Elements mass={
+            {"H",10},{"He",40},{"Li",70},{"Be",90},{"B",110},{"C",120},{"N",140},
+            {"O",160},{"F",190},{"Ne",200},{"Na",230},{"Mg",240},{"Al",270},{"Si",280},
+            {"P",310},{"S",320},{"Cl",355},{"Ar",400},{"K",390},{"Ca",400},{"Ti",480},
+            {"Cr",520},{"Mn",550},{"Fe",560},{"Co",590},{"Ni",590},{"Cu",640},{"Zn",650},
+            {"As",750},{"Br",800},{"Sr",880},{"Ag",1080},{"Sn",1190},{"I",1270},
+            {"Ba",1370},{"Pt",1950},{"Au",1970},{"Hg",2010},{"Pb",2070}
+        };
+        size_t p=0;
+        auto composition=parse(formula,p);
+        require(p==formula.size());
+        Int total=0;
+        string terms;
+        for (const auto &kv : composition) {
+            require(mass.count(kv.first));
+            auto m=mass.at(kv.first);
+            total+=m*kv.second;
+            if (!terms.empty()) terms+=" + ";
+            terms+=std::to_string(m/10)+(m%10?".5":"")+"×"+std::to_string(kv.second);
+        }
+        return {"molar_mass","按常用高中近似原子量，M("+formula+")="+terms+"="+
+            std::to_string(total/10)+(total%10?".5":"")+" g/mol"};
+    } catch (const Reject &) { return {}; }
+}

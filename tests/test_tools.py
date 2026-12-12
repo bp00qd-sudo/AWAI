@@ -179,6 +179,21 @@ class ExportTests(unittest.TestCase):
             self.write(altered)
             self.assertFalse(verify(self.path, benchmark=True)['ok'])
 
+    def test_malformed_events(self):
+        rows = self.write(self.transfers())
+        self.publish([dict(rows[0], seq=True)] + rows[1:])
+        self.assertFalse(verify(self.path)['ok'])
+        self.write([{'item_id': 'P6', 'status': 'received'}])
+        self.assertFalse(verify(self.path)['ok'])
+        self.write([{'item_id': 'P1', 'status': 'verified'}])
+        self.assertFalse(verify(self.path)['ok'])
+        rows = self.write(self.benchmark())
+        rows[1]['details'] = None
+        self.publish(rows)
+        self.assertFalse(verify(self.path, benchmark=True)['ok'])
+        self.side.write_bytes(b'\xff')
+        self.assertFalse(verify(self.path)['ok'])
+
 
 if __name__ == '__main__':
     unittest.main()

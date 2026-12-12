@@ -42,7 +42,14 @@ double readNumber(const string &s, size_t &p) {
         ++p;
         while (digit(s[p])) ++p;
     }
-    require(p > start && p - start <= 16);
+    require(p > start);
+    if (s[p]=='e' || s[p]=='E') {
+        ++p;
+        if (s[p]=='-' || s[p]=='+') ++p;
+        require(digit(s[p]));
+        while (digit(s[p])) ++p;
+    }
+    require(p - start <= 32);
     std::istringstream in(s.substr(start,p-start));
     in.imbue(std::locale::classic());
     double value;
@@ -75,7 +82,25 @@ class Parser {
         double sign = take('-') ? -1 : 1;
         if (sign > 0) take('+');
         Poly v;
-        if (take('(')) {
+        if (s.compare(p,3,"sin")==0 || s.compare(p,3,"cos")==0 ||
+            s.compare(p,3,"tan")==0) {
+            const char fn=s[p];
+            p+=3;
+            require(take('('));
+            Poly arg=sum(depth+1);
+            require(arg.constant() && std::isfinite(arg.c) && std::abs(arg.c)<=1e9);
+            if (s.compare(p,3,"deg")==0) {
+                p+=3;
+                arg.c=std::remainder(arg.c,360)*std::acos(-1.0)/180;
+            }
+            require(take(')'));
+            if (fn=='t') require(std::abs(std::cos(arg.c))>1e-13);
+            v.c=fn=='s'?std::sin(arg.c):fn=='c'?std::cos(arg.c):std::tan(arg.c);
+            if (std::abs(v.c)<1e-14) v.c=0;
+        } else if (s.compare(p,2,"pi")==0) {
+            p+=2;
+            v.c=std::acos(-1.0);
+        } else if (take('(')) {
             v = sum(depth+1);
             require(take(')'));
         } else if (take('x')) v.b = 1;
@@ -141,11 +166,10 @@ public:
     }
 };
 
-Solution physics(string s) {
-    for (const auto &tag : {"牛顿第二定律","F=ma","U=IR","欧姆定律","匀变速","动能"}) strip(s,tag);
-    if (!s.empty() && (s[0]==',' || s[0]==':')) s.erase(0,1);
-    std::map<string,double> values;
-    string requested;
+using Values=std::map<string,double>;
+
+Values parameters(const string &s, string &requested) {
+    Values values;
     size_t p = 0;
     while (p<s.size()) {
         size_t end=s.find('=',p);
@@ -165,15 +189,65 @@ Solution physics(string s) {
             ++p;
         } else {
             bool neg=s[p]=='-';
-            if (neg) ++p;
+            if (neg || s[p]=='+') ++p;
             values[key]=(neg?-1:1)*readNumber(s,p);
         }
         if (p < s.size()) {
             require(s[p++]==',' && p<s.size());
         }
     }
+    return values;
+}
+
+Solution sequence(string s) {
+    const bool ap = s.find("等差")==0;
+    strip(s,ap ? "等差":"等比");
+    strip(s,"数列"); strip(s,":");
+    string requested;
+    auto m=parameters(s,requested);
+    const char *key = ap ? "d" : "q";
+    require(requested.empty() && m.size()==3 && m.count("n") && m.count("a1") && m.count(key));
+    const double n=m.at("n"), a=m.at("a1"), r=m.at(key);
+    require(n>=1 && n<=1000000 && std::floor(n)==n);
+    double last, sum;
+    if (ap) {
+        last=a+(n-1)*r;
+        sum=n*(a+last)/2;
+    } else {
+        require(a!=0 && r!=0);
+        last=a*std::pow(r,n-1);
+        if (r==1) sum=a*n;
+        else if (r>0 && std::abs(r-1)<0.01)
+            sum=a*std::expm1(n*std::log(r))/(r-1);
+        else sum=(last*r-a)/(r-1);
+        require(last!=0);
+    }
+    return {ap?"arithmetic_sequence":"geometric_sequence",
+        "第 "+fmt(n)+" 项为 "+fmt(last)+"，前 "+fmt(n)+" 项和为 "+fmt(sum)+"。"};
+}
+
+Solution physics(string s) {
+    const bool parallel=s.find("并联")==0;
+    const bool circuit=parallel || s.find("串联")==0;
+    for (const auto &tag : {"牛顿第二定律","F=ma","U=IR","欧姆定律","匀变速","动能","串联","并联"}) strip(s,tag);
+    if (!s.empty() && (s[0]==',' || s[0]==':')) s.erase(0,1);
+    string requested;
+    auto values=parameters(s,requested);
     auto get = [&](const string &key) { require(values.count(key)); return values.at(key); };
     auto accepts = [&](const string &key) { return requested.empty() || requested == key; };
+    if (circuit) {
+        bool voltage=values.count("U");
+        require(values.size()==(voltage ? 3u : 2u) &&
+                (accepts("R") || (voltage && accepts("I"))));
+        const double a=get("R1"), b=get("R2");
+        require(a>0 && b>0);
+        const double r=parallel ? 1/(1/a+1/b) : a+b;
+        require(r>0);
+        string answer=parallel ? "并联，1/R=1/R₁+1/R₂" : "串联，R=R₁+R₂";
+        answer+="，总电阻 R="+fmt(r)+" Ω";
+        if (voltage) answer+="，总电流 I=U/R="+fmt(get("U")/r)+" A";
+        return {parallel?"parallel":"series",answer};
+    }
     if (values.size()==3 && accepts("v")) {
         require(get("t")>=0);
         return {"velocity","v=v₀+at=" + fmt(get("v0")+get("a")*get("t")) + " m/s"};
@@ -230,10 +304,16 @@ Solution solve(const string &mode, const string &input) {
         if (mode=="math" || mode=="general") {
             strip(s,"解方程"); strip(s,"计算");
             strip(s,":");
+            if (s.find("等差")==0 || s.find("等比")==0) return sequence(s);
+            replaceAll(s,"π","pi"); replaceAll(s,"°","deg"); replaceAll(s,"度","deg");
             return Parser(s).parse();
         }
         if (mode=="physics") return physics(s);
         if (mode=="chemistry") {
+            if (s.find("摩尔质量")==0) {
+                strip(s,"摩尔质量"); strip(s,":");
+                return molarMass(s);
+            }
             strip(s,"配平"); strip(s,":");
             replaceAll(s,"→","="); replaceAll(s,"->","=");
             return balance(s);

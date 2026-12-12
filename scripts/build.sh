@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# macOS ships Bash 3.2, whose nounset rejects empty array expansion.
+set -eo pipefail
 variant=${1:-probe}
 mkdir -p build/{lib,reports} artifacts
 arch=(-DCMAKE_SYSTEM_NAME=watchOS -DCMAKE_OSX_SYSROOT=watchos -DCMAKE_OSX_ARCHITECTURES=arm64
