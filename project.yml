@@ -1,0 +1,80 @@
+name: AWAI
+options:
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "26.0"
+    watchOS: "27.0"
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: NO
+    SWIFT_VERSION: "5.0"
+    SWIFT_OPTIMIZATION_LEVEL: -Osize
+    SWIFT_STRICT_CONCURRENCY: minimal
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    CLANG_CXX_LANGUAGE_STANDARD: c++17
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: 1
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    GENERATE_INFOPLIST_FILE: NO
+    DEAD_CODE_STRIPPING: YES
+    DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+    STRIP_INSTALLED_PRODUCT: YES
+targets:
+  AWAI:
+    type: application
+    platform: iOS
+    sources:
+      - iOSCompanion
+      - SharedApple
+    settings:
+      base:
+        INFOPLIST_FILE: build/Phone.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: com.bp00qd.awai
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    dependencies:
+      - target: AWAIWatch
+        embed: true
+  AWAIWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - WatchApp
+      - SharedApple
+      - path: Engine/ChatView.swift
+        optional: true
+      - path: models/manifest.json
+        optional: true
+      - path: models/benchmark.json
+        optional: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bp00qd.awai.watchkitapp
+        WATCHOS_DEPLOYMENT_TARGET: "27.0"
+        TARGETED_DEVICE_FAMILY: "4"
+        INFOPLIST_FILE: build/Watch.plist
+        SWIFT_OBJC_BRIDGING_HEADER: WatchApp/Bridge.h
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/SharedCore/include
+          - $(SRCROOT)/Engine/include
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/build/lib
+        OTHER_LDFLAGS: "$(inherited) -lawaicore $(AWAI_ENGINE_LIBS)"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(AWAI_SWIFT_FLAGS)"
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) $(AWAI_C_FLAGS)"
+    dependencies:
+      - sdk: libc++.tbd
+schemes:
+  AWAI:
+    build:
+      targets:
+        AWAI: all
+    run:
+      config: Release
+    archive:
+      config: Release

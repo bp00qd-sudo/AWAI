@@ -1,0 +1,34 @@
+name: Build AWAI IPA
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Select the probe pair or the on-device model build
+        required: true
+        type: choice
+        options: [probe, engine]
+        default: probe
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: bash scripts/apple-env.sh
+      - name: Compile, inspect and package
+        run: bash scripts/build.sh "${{ inputs.variant }}"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: AWAI-${{ inputs.variant }}
+          path: artifacts/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: reports-${{ inputs.variant }}
+          path: build/reports/
+          retention-days: 7

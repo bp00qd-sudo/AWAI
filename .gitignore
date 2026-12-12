@@ -1,4 +1,5 @@
 build/
+Engine/.test/
 artifacts/
 .dist/
 *.xcodeproj/
