@@ -24,6 +24,31 @@ private enum Subject: String, CaseIterable, Codable {
         case .general: return "日常对话与通用问答。无法离线核实的信息要说明。"
         }
     }
+    var operations: [String:String] {
+        switch self {
+        case .math: return ["calc":"x^2-5x+6=0"]
+        case .physics: return ["force":"m=2,a=3,F=?", "current":"U=12,R=3,I=?", "energy":"m=2,v=3,Ek=?"]
+        case .chemistry: return ["balance":"Fe+O2=Fe2O3","mass":"CaCO3"]
+        case .biology: return ["cross":"Aa*Aa"]
+        case .general: return [:]
+        }
+    }
+
+    func toolPrompt(_ text: String) -> String {
+        let forms = operations.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator:" 或 ")
+        return "仅输出工具调用。可用格式 \(forms)。依据题目替换参数。物理使用国际单位。不能确定请输出 none。题目\n\(text)"
+    }
+
+    func evaluate(_ call: String) throws -> String {
+        let parts = call.split(separator:":",maxSplits:1)
+        guard parts.count == 2, operations[String(parts[0])] != nil,
+              parts[1].utf8.count <= 256 else { throw TransferIssue("未识别出可计算的问题，请改用自由问答。") }
+        let input = (parts[0] == "mass" ? "摩尔质量:" : "") + String(parts[1])
+        let json = Lab.decode(awai_solve(rawValue,input))
+        guard json["ok"] as? Bool == true, let result = json["answer"] as? String,
+              !result.isEmpty else { throw TransferIssue("请检查模型提取的参数，或在学科工具中手动输入。") }
+        return "提取式 \(input)\n\(result)"
+    }
 }
 
 private func resource<T: Decodable>(_ name: String) throws -> T {
@@ -236,7 +261,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             code = awai_step(ptr, threads, shouldFinish)
             guard code >= 0 else { throw error }
             stats = awai_stats(ptr)
-            if let ids = awai_output(ptr), stats.generated > r.tokens.count {
+            if let ids = awai_output(ptr), Int(stats.generated) > r.tokens.count {
                 r.tokens = Array(UnsafeBufferPointer(start:ids, count:Int(stats.generated)))
                 if let text = String(validatingUTF8: awai_answer(ptr)) { r.answer = text }
                 if !isTest { try r.persist() }
@@ -322,6 +347,37 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             do {
                 let reply = try self.run(model,r,start:start)
                 self.log.write(item:item, status:"completed", details:reply.details)
+            } catch {
+                self.log.write(item:item,status:"failed",details:["error":error.localizedDescription])
+                throw error
+            }
+        }
+    }
+
+    func solve(_ question:String, subject:Subject, model:LocalModel, context:Int32, kv:Int32, threads:Int32) {
+        guard subject != .general else { return }
+        launch {
+            let item = "tool-" + UUID().uuidString
+            self.log.write(item:item,status:"started",details:["subject":subject.rawValue])
+            do {
+                let prompt = model.format(subject.toolPrompt(question),subject:subject,deep:false,benchmark:true)
+                let r = Request(subject:subject,question:question,prompt:prompt,sha:model.sha256,
+                                context:context,sampling:0,kv:kv,threads:threads,limit:64)
+                let ptr = try self.load(model,r)
+                guard awai_start(ptr,prompt,64,0,false,nil,0),
+                      awai_tool_grammar(ptr,subject.rawValue) else { throw self.error }
+                let start = self.now
+                var code: Int32 = 0
+                self.publish("正在提取计算参数…")
+                while code == 0 && !self.shouldPause && self.thermal != .critical && self.now - start < 20 {
+                    code = awai_step(ptr,self.thermal == .serious ? 1 : threads,false)
+                }
+                guard code >= 0 else { throw self.error }
+                guard code == 1 else { throw TransferIssue("提取未完成，请重试或使用学科工具。") }
+                let reply = try subject.evaluate(String(cString:awai_answer(ptr)))
+                self.publish("请核对提取式及单位", answer:reply)
+                self.log.write(item:item,status:"completed",details:["seconds":self.now - start,
+                    "generated":awai_stats(ptr).generated,"sha256":model.sha256])
             } catch {
                 self.log.write(item:item,status:"failed",details:["error":error.localizedDescription])
                 throw error
@@ -467,6 +523,11 @@ struct ChatView: View {
             }
             Button(deep ? "深思 60 秒" : "快速回答") { submit() }
                 .disabled(question.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            if subject != .general {
+                Button("提取并计算") {
+                    chat.solve(question,subject:subject,model:model,context:context,kv:Int32(kv),threads:Int32(threads))
+                }.disabled(question.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            }
             Button("清空对话") { chat.forget(); question = "" }
         }
     }

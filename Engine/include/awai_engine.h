@@ -25,6 +25,8 @@ uint64_t awai_available(void);
 // sampling: 0 greedy, 1 Qwen3 thinking, 2 Qwen3.5 thinking.
 bool awai_start(awai_engine * engine, const char * prompt, int32_t max_output,
                 int32_t sampling, bool reuse, const int32_t * resume, int32_t count);
+// Optional GBNF sampler for a NEW tool request. Never pass user-authored grammars.
+bool awai_tool_grammar(awai_engine * engine, const char * subject);
 // One microbatch at most. 0 = more, 1 = EOG, 2 = budget exhausted, -1 = error.
 int32_t awai_step(awai_engine * engine, int32_t threads, bool finish_thinking);
 awai_metrics awai_stats(const awai_engine * engine);

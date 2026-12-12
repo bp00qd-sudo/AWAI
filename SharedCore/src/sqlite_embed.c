@@ -9,6 +9,12 @@
 #define SQLITE_TEMP_STORE 3
 #define SQLITE_THREADSAFE 1
 #define SQLITE_DQS 0
+#if defined(__APPLE__)
+/* Only in-memory FTS indexes are used here. Disable macOS network-filesystem
+ * locking and its host-identity dependency on Apple embedded targets. */
+#define SQLITE_ENABLE_LOCKING_STYLE 0
+#define HAVE_GETHOSTUUID 0
+#endif
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"

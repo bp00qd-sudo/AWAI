@@ -242,6 +242,40 @@ bool awai_start(awai_engine *e, const char *prompt, int32_t maxOut, int32_t samp
     return true;
 } catch (const std::exception &ex) { setError(ex.what()); return false; }
 
+bool awai_tool_grammar(awai_engine *e, const char *subject) try {
+    require(e && subject && e->sampler && !e->m.thinking && !e->m.generated, "工具请求无效。");
+    // Each model can select one operation from its subject or decline the call.
+    // Parameter values must still pass SharedCore validation after parsing.
+    const std::string mode(subject);
+    const char *rules = nullptr;
+    if (mode == "math") {
+        rules = R"gbnf(root ::= "none" | "calc:" [0-9x.+*/=()^-]+
+)gbnf";
+    } else if (mode == "physics") {
+        rules = R"gbnf(root ::= "none" | "force:m=" num ",a=" num ",F=?" | "current:U=" num ",R=" num ",I=?" | "energy:m=" num ",v=" num ",Ek=?"
+num ::= "-"? [0-9]+ ("." [0-9]+)?
+)gbnf";
+    } else if (mode == "chemistry") {
+        rules = R"gbnf(root ::= "none" | "balance:" side "=" side | "mass:" formula
+side ::= formula ("+" formula)*
+formula ::= [A-Z] [A-Za-z0-9()]*
+)gbnf";
+    } else if (mode == "biology") {
+        rules = R"gbnf(root ::= "none" | "cross:" pair "*" pair
+pair ::= [A-Za-z] [A-Za-z]
+)gbnf";
+    }
+    require(rules, "该模式没有工具模板。");
+    auto grammar = llama_sampler_init_grammar(e->vocab, rules, "root");
+    require(grammar, "语法约束初始化失败。");
+    auto chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (!chain) { llama_sampler_free(grammar); throw std::runtime_error("采样链初始化失败。"); }
+    llama_sampler_chain_add(chain, grammar);
+    llama_sampler_chain_add(chain, e->sampler);
+    e->sampler = chain;
+    return true;
+} catch (const std::exception &ex) { setError(ex.what()); return false; }
+
 int32_t awai_step(awai_engine *e, int32_t threads, bool finish) try {
     require(e, "引擎未加载。");
     return e->step(threads, finish);

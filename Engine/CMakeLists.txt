@@ -18,6 +18,12 @@ if(NOT CMAKE_ARCHIVE_OUTPUT_DIRECTORY)
     set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 endif()
 get_filename_component(output "${CMAKE_ARCHIVE_OUTPUT_DIRECTORY}" ABSOLUTE)
+if(CMAKE_SYSTEM_NAME STREQUAL "watchOS")
+    # ggml-backend.cpp uses sys/sysctl.h. Apple SDKs only expose its BSD
+    # typedefs when _DARWIN_C_SOURCE overrides ggml's strict POSIX profile.
+    add_compile_definitions(_DARWIN_C_SOURCE=1)
+    add_compile_options(-include sys/types.h)
+endif()
 add_subdirectory("${LLAMA_SOURCE_DIR}" llama EXCLUDE_FROM_ALL)
 add_library(awaiengine STATIC awai_engine.cpp)
 target_compile_features(awaiengine PRIVATE cxx_std_17)
