@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.22)
+project(AWAIHost LANGUAGES C CXX)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+add_subdirectory(../SharedCore core)
+if(LLAMA_SOURCE_DIR)
+  add_subdirectory(../Engine engine EXCLUDE_FROM_ALL)
+  # Compile the same engine source with host DLL visibility. The watch
+  # continues to link the original static target.
+  add_library(awaihost SHARED ../Engine/awai_engine.cpp)
+  target_compile_features(awaihost PRIVATE cxx_std_17)
+  target_include_directories(awaihost PRIVATE ../Engine/include)
+  target_link_libraries(awaihost PRIVATE llama)
+  set_target_properties(awaihost PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  if(MSVC)
+    target_compile_options(awaihost PRIVATE /utf-8)
+  endif()
+endif()

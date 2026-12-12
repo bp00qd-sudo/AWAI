@@ -1,0 +1,200 @@
+"""Local study-data checks and optional, explicitly enabled Chat Completions requests."""
+import argparse
+from collections import Counter, defaultdict
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import re
+import unicodedata
+from urllib.parse import urlsplit
+from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+SUBJECTS = {
+    "math": "高考数学。检查定义域与解，列关键算式。",
+    "physics": "高考物理。说明适用条件、方向与单位。",
+    "chemistry": "高考化学。核对元素、电荷守恒与反应条件。",
+    "biology": "高考生物。用教材术语，区分结论与依据。",
+    "general": "日常对话与通用问答。无法离线核实的信息要说明。",
+    "tool": "根据已提供的本地工具计算结果，说明适用条件和单位，不编造缺失的结果。",
+}
+SEED = 720
+SAMPLE_RATE = .10
+
+
+def system(subject):
+    return "请用中文简答，先给结论。条件不足请说明。" + SUBJECTS[subject]
+
+
+def digest(text):
+    return sha256(text.encode()).hexdigest()
+
+
+def dumps(row):
+    return json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def write_rows(path, rows):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf8", newline="\n") as stream:
+        for row in rows:
+            print(dumps(row), file=stream)
+
+
+def load(path, answers=False):
+    rows = []
+    with Path(path).open(encoding="utf-8-sig") as f:
+        for i, line in enumerate(f, 1):
+            row = json.loads(line)
+            if not isinstance(row, dict) or row.get("subject") not in SUBJECTS:
+                raise ValueError(f"{path}:{i} 科目错误")
+            keys = ["id", "question"] + (["answer"] if answers else [])
+            for field in keys:
+                value = row.get(field)
+                if not isinstance(value, str) or not value.strip() or any(
+                        marker in value.lower() for marker in ("<|", "<think>", "</think>")):
+                    raise ValueError(f"{path}:{i} 无效字段 {field}")
+            rows.append(row)
+    if not rows:
+        raise ValueError(f"空数据文件 {path}")
+    return rows
+
+
+def canonical(text):
+    return re.sub(r"[\s。？！?,，;；]+", "", unicodedata.normalize("NFKC", text)).strip()
+
+
+def check_splits(groups):
+    """Avoid logging held-out questions or solutions. Compare near matches via an inverted index."""
+    ids, exact, lookup, sizes = set(), set(), defaultdict(list), []
+    for split, rows in groups.items():
+        for i, row in enumerate(rows, 1):
+            q = canonical(row["question"])
+            if not q or row["id"] in ids or q in exact:
+                raise ValueError(f"{split}:{i} 发现重复编号、重复题目或空题")
+            grams = {q[j:j + 3] for j in range(max(1, len(q) - 2))}
+            overlaps = Counter(k for gram in grams for k in lookup[gram])
+            if any(hits / (len(grams) + sizes[k] - hits) >= .82 for k, hits in overlaps.items()):
+                raise ValueError(f"{split}:{i} 疑似近重复，请人工排查")
+            ids.add(row["id"])
+            exact.add(q)
+            for gram in grams:
+                lookup[gram].append(len(sizes))
+            sizes.append(len(grams))
+
+
+def audit(rows):
+    selected = []
+    for subject in SUBJECTS:
+        pool = [r for r in rows if r["subject"] == subject]
+        pool.sort(key=lambda r: digest(f"{SEED}/{r['id']}"))
+        for row in pool[:math.ceil(len(pool) * SAMPLE_RATE)]:
+            selected.append({**row, "fingerprint": digest(dumps(row)), "approved": None})
+    return selected
+
+
+def verify_audit(rows, reviews):
+    expected = audit(rows)
+    if len(expected) != len(reviews):
+        raise ValueError("抽查数量不一致")
+    by_id = {r["id"]: r for r in reviews}
+    for row in expected:
+        review = by_id.get(row["id"])
+        if not review or review.get("approved") is not True or review != {**row, "approved": True}:
+            raise ValueError(f"尚未通过审核或数据已改变 {row['id']}")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def ask(row, model, base, key):
+    url = urlsplit(base)
+    if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
+        raise ValueError("OPENAI_BASE_URL 必须为 HTTPS 接口根路径")
+    prompts = [
+        {"role": "system", "content": system(row["subject"]) + "仅给可核验的简短解答，控制在150字内。"},
+        {"role": "user", "content": row["question"]},
+    ]
+    body = dict(model=model, messages=prompts, max_tokens=256, temperature=.2)
+    req = Request(base.rstrip("/") + "/chat/completions", data=dumps(body).encode(),
+                  headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    with build_opener(NoRedirect()).open(req, timeout=60) as response:
+        reply = json.loads(response.read(2_000_000))
+    choice = reply["choices"][0]
+    ans = choice["message"]["content"]
+    if choice.get("finish_reason") != "stop" or not isinstance(ans, str) or not ans.strip():
+        raise ValueError("答复为空或截断，停止后续调用")
+    if any(s in ans.lower() for s in ("<think>", "</think>", "<|")):
+        raise ValueError("答复包含模板或思考标记，停止后续调用")
+    usage = reply.get("usage") or {}
+    return dict(id=row["id"], subject=row["subject"], question=row["question"], answer=ans.strip(),
+                teacher=model, prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"))
+
+
+def distill(rows, path, limit, reserve, budget, execute=False):
+    if limit < 1 or not (0 < reserve <= budget <= 100) or min(len(rows), limit) * reserve > budget:
+        raise ValueError("调用预算超限，请降低条数或重新核对价格")
+    batch = rows[:limit]
+    print(f"拟请求 {len(batch)} 次，按手填单次预留估计共 {len(batch) * reserve:.2f} 元")
+    if not execute:
+        print("预览模式，未发送数据")
+        return
+    key, model, base = (os.environ[k] for k in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL"))
+    if not all(x.strip() for x in (key, model, base)):
+        raise ValueError("缺少服务配置")
+    # New output only. Preserve completed rows if a later request fails. Never auto-retry.
+    write_rows(path, (ask(row, model, base, key) for row in batch))
+
+
+def package(rows, dev, reviews, output):
+    verify_audit(rows, reviews)
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    metadata = {"seed": SEED, "audit_count": len(reviews), "sha256": {}}
+    for name, source in [("train", rows), ("dev", dev)]:
+        target = output / (name + ".jsonl")
+        write_rows(target, ({k: r[k] for k in ("id", "subject", "question", "answer")} for r in source))
+        metadata["sha256"][name] = sha256(target.read_bytes()).hexdigest()
+    (output / "checks.json").write_text(dumps(metadata) + "\n", encoding="utf8")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["check", "distill", "sample", "prepare"])
+    p.add_argument("--train", required=True)
+    p.add_argument("--dev", required=True)
+    p.add_argument("--blind", required=True)
+    p.add_argument("--out")
+    p.add_argument("--reviews")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--budget-cny", type=float)
+    p.add_argument("--reserve-cny", type=float)
+    p.add_argument("--execute", action="store_true", help="send training questions to the configured provider")
+    a = p.parse_args()
+    rows = load(a.train, answers=a.action in ("sample", "prepare"))
+    dev = load(a.dev, answers=a.action == "prepare")
+    check_splits(dict(blind=load(a.blind), dev=dev, train=rows))
+    print("通过题面检查，训练分布", dict(Counter(r["subject"] for r in rows)))
+    if a.action == "check":
+        return
+    if not a.out:
+        p.error("缺少 --out")
+    if a.action == "distill":
+        if a.budget_cny is None or a.reserve_cny is None:
+            p.error("显式指定 --budget-cny 和 --reserve-cny")
+        distill(rows, a.out, a.limit, a.reserve_cny, a.budget_cny, a.execute)
+    if a.action == "sample":
+        write_rows(a.out, audit(rows))
+    if a.action == "prepare":
+        if not a.reviews:
+            p.error("缺少 --reviews")
+        package(rows, dev, load(a.reviews, answers=True), a.out)
+
+
+if __name__ == "__main__":
+    main()

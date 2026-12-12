@@ -1,0 +1,5 @@
+{"id":"sm-m","subject":"math","question":"sin(30°)+cos(π/3)","kind":"numeric","answer":1,"atol":0.000001,"origin":"existing","source":"本地接口测试"}
+{"id":"sm-p","subject":"physics","question":"m=2,a=3,F=?","kind":"numeric","answer":6,"unit":"N","atol":0,"origin":"existing","source":"本地接口测试"}
+{"id":"sm-c","subject":"chemistry","question":"摩尔质量:NaCl","kind":"numeric","answer":58.5,"unit":"g/mol","atol":0,"origin":"existing","source":"本地接口测试"}
+{"id":"sm-b","subject":"biology","question":"Aa×Aa","kind":"manual","rubric":"仅当基因型比例 AA:Aa:aa 为 1:2:1 时给满分。","origin":"existing","source":"本地接口测试"}
+{"id":"sm-g","subject":"general","question":"选择表示一周天数的选项。A.7 B.8","kind":"choice","answer":"A","origin":"existing","source":"本地接口测试"}
