@@ -36,6 +36,7 @@ def package(variant, profile):
             assert pl['WKApplication'] and pl['WKRunsIndependentlyOfCompanionApp']
             assert pl.get('NSAppTransportSecurity',{})==({'NSAllowsLocalNetworking':True} if profile=='B' else {})
             assert pl['AWAIVariant']==variant
+            assert (app/'awai.sqlite').stat().st_size > 0
             if variant=='engine':
                 for name in ('manifest.json','benchmark.json'):
                     assert (app/name).is_file(), name

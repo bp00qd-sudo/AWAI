@@ -22,6 +22,11 @@ extern "C" {
 AWAI_API char *awai_probe_sqlite(void);
 AWAI_API char *awai_solve(const char *mode, const char *input);
 AWAI_API char *awai_search(const char *mode, const char *query);
+/* Activate a verified SQLite index in read-only mode. Failed replacement
+ * preserves the previous index. Close before removing an active file. */
+AWAI_API char *awai_open_knowledge(const char *path);
+AWAI_API void awai_close_knowledge(void);
+AWAI_API char *awai_index_terms(const char *text);
 AWAI_API void awai_free(char *result);
 
 #ifdef __cplusplus

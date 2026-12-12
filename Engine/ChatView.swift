@@ -58,6 +58,10 @@ private func resource<T: Decodable>(_ name: String) throws -> T {
     return try JSONDecoder().decode(T.self, from: Data(contentsOf: url))
 }
 
+private struct Turn {
+    let question, answer: String
+}
+
 private struct LocalModel: Decodable, Identifiable {
     let id, name, family, filename, sha256: String
     let size: Int
@@ -67,7 +71,7 @@ private struct LocalModel: Decodable, Identifiable {
     var installed: Bool { (try? TransferSpec.byteCount(url)) == size }
     var sampling: Int32 { family == "qwen35" ? 2 : (family == "qwen3" ? 1 : 0) }
 
-    func format(_ input: String, subject: Subject, deep: Bool, previous: String = "",
+    func format(_ input: String, subject: Subject, deep: Bool, previous: Turn? = nil,
                 knowledge: Bool = false, benchmark: Bool = false) -> String {
         func plain(_ s: String) -> String {
             s.replacingOccurrences(of: "<|", with: "＜|")
@@ -77,8 +81,9 @@ private struct LocalModel: Decodable, Identifiable {
         var instruction = "请用中文简答，先给结论。条件不足请说明。"
         if !benchmark { instruction += subject.prompt }
         var prompt = "<|im_start|>system\n\(instruction)<|im_end|>\n"
-        if !previous.isEmpty {
-            prompt += "<|im_start|>user\n上一轮内容\n\(plain(previous))<|im_end|>\n"
+        if let previous {
+            prompt += "<|im_start|>user\n\(plain(previous.question))<|im_end|>\n"
+            prompt += "<|im_start|>assistant\n\(plain(previous.answer))<|im_end|>\n"
         }
         var context = ""
         if knowledge && subject != .general {
@@ -113,18 +118,29 @@ private struct Request: Codable {
     var snapshotThreads: Int32?
     var snapshotVersion: String?
     static let snapshotABI = "bbad387c-aw1"
-    static var journal: URL { URL.applicationSupportDirectory.appendingPathComponent("chat.json") }
-    static var binary: URL { URL.applicationSupportDirectory.appendingPathComponent("chat.kv") }
-    static func read() -> Self? {
-        guard let count = try? TransferSpec.byteCount(journal), count < 512_000,
-              let data = try? Data(contentsOf: journal) else { return nil }
-        return try? JSONDecoder().decode(Self.self, from: data)
+    private static func journal(_ subject: Subject) -> URL {
+        URL.applicationSupportDirectory.appendingPathComponent("chat-\(subject.rawValue).json")
+    }
+    var binary: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("chat-\(subject.rawValue).kv")
+    }
+    static func readAll() -> [Subject:Self] {
+        var progress = [Subject:Self]()
+        for s in Subject.allCases {
+            let url = journal(s)
+            guard let count = try? TransferSpec.byteCount(url), count < 512_000,
+                  let data = try? Data(contentsOf:url),
+                  let r = try? JSONDecoder().decode(Self.self, from:data),
+                  r.subject == s else { continue }
+            progress[s] = r
+        }
+        return progress
     }
     func persist() throws {
-        try JSONEncoder().encode(self).write(to: Self.journal, options: .atomic)
+        try JSONEncoder().encode(self).write(to: Self.journal(subject), options: .atomic)
     }
-    static func clear() {
-        try? FileManager.default.removeItem(at: journal)
+    func clear() {
+        try? FileManager.default.removeItem(at: Self.journal(subject))
         try? FileManager.default.removeItem(at: binary)
     }
 }
@@ -135,7 +151,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
     @Published private(set) var busy = false
     @Published private(set) var output = ""
     @Published private(set) var status = ""
-    @Published private(set) var saved: Request? = Request.read()
+    @Published private(set) var saved = Request.readAll()
     @Published private(set) var thinking = false
     @Published private(set) var testing = false
     private let worker = DispatchQueue(label: "AWAI.decode", qos: .userInitiated)
@@ -143,7 +159,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
     private var pause = false, finish = false
     private var engine: OpaquePointer?
     private var loaded = ""
-    private var previous: [Subject:String] = [:]
+    private var previous: [Subject:Turn] = [:]
     private let log = ProbeLog.shared
     private var thermal: ProcessInfo.ThermalState { ProcessInfo.processInfo.thermalState }
     private var shouldPause: Bool { lock.withLock { pause } }
@@ -153,13 +169,12 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
 
     func stop() { lock.withLock { pause = true } }
     func conclude() { lock.withLock { finish = true } }
-    func forget() {
+    func forget(_ subject:Subject) {
         guard !busy else { return }
-        saved = nil
+        saved.removeValue(forKey:subject)?.clear()
         output = ""
         status = ""
-        Request.clear()
-        worker.async { self.previous.removeAll(); self.release() }
+        worker.async { self.previous[subject] = nil }
     }
     func clearDisplay() {
         if !busy { output = ""; status = "" }
@@ -221,7 +236,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         try f.synchronize()
         try f.close()
         let digest = try hash(temp)
-        try TransferSpec.publish(temp, as: Request.binary)
+        try TransferSpec.publish(temp, as: r.binary)
         r.binaryDigest = digest
         r.snapshotThreads = awai_stats(ptr).threads
         r.snapshotVersion = Request.snapshotABI
@@ -244,8 +259,8 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         if let digest = r.binaryDigest, r.snapshotThreads == stats.threads,
            r.build == (Bundle.main.object(forInfoDictionaryKey:"AWAIRevision") as? String ?? "local"),
            r.snapshotVersion == Request.snapshotABI, !shouldPause,
-           (try? hash(Request.binary)) == digest {
-            restored = awai_restore(ptr, Request.binary.path)
+           (try? hash(r.binary)) == digest {
+            restored = awai_restore(ptr, r.binary.path)
         }
         r.binaryDigest = nil
         if !isTest { try r.persist() }
@@ -302,8 +317,10 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         } else if code == 0 {
             if !shouldPause && thermal != .critical { try? saveSnapshot(ptr, &r) }
         } else {
-            Request.clear()
-            if complete { previous[r.subject] = String("问：\(r.question)\n答：\(r.answer)".prefix(180)) }
+            r.clear()
+            if complete {
+                previous[r.subject] = Turn(question:String(r.question.prefix(90)), answer:String(r.answer.prefix(90)))
+            }
         }
         return (outcome, details)
     }
@@ -322,7 +339,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
                 self.release()
                 self.publish(error.localizedDescription)
             }
-            let checkpoint = Request.read()
+            let checkpoint = Request.readAll()
             DispatchQueue.main.async {
                 self.saved = checkpoint
                 self.thinking = false
@@ -338,7 +355,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             self.lock.withLock { self.finish = end }
             let sampling = deep ? model.sampling : 0
             let prompt = model.format(question, subject:subject, deep:deep,
-                                      previous:self.previous[subject] ?? "", knowledge:knowledge)
+                                      previous:self.previous[subject], knowledge:knowledge)
             let r = resume ?? Request(subject:subject, question:question, prompt:prompt,
                 sha:model.sha256, context:context, sampling:sampling, kv:kv, threads:threads,
                 limit:sampling > 0 ? 0 : 96)
@@ -428,7 +445,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
 struct ChatView: View {
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var chat = ChatRunner.shared
-    @State private var subject: Subject = .math
+    @AppStorage("chatSubject") private var subject: Subject = .math
     @State private var question = ""
     @State private var models: [LocalModel] = []
     @AppStorage("chatModel") private var modelID = "qwen25"
@@ -442,10 +459,10 @@ struct ChatView: View {
     private var model:LocalModel? { models.first { $0.id == modelID } }
     private var context: Int32 { Int32(model?.family == "qwen3" ? min(1024,capacity) : capacity) }
 
-    private func submit(_ saved:Request? = nil, end:Bool = false) {
+    private func submit() {
         guard let model else { return }
         chat.ask(question, subject:subject, model:model, deep:deep, knowledge:knowledge,
-                 context:context, kv:Int32(kv), threads:Int32(threads), resume:saved, end:end)
+                 context:context, kv:Int32(kv), threads:Int32(threads))
     }
     private func refresh() {
         do {
@@ -457,6 +474,14 @@ struct ChatView: View {
     }
     var body: some View {
         List {
+            if !chat.busy {
+                Picker("模式",selection:$subject) {
+                    ForEach(Subject.allCases,id:\.self) { s in
+                        Text(s.label + (chat.saved[s] == nil ? "" : " · 暂停")).tag(s)
+                    }
+                }
+                .onChange(of:subject) { _,_ in chat.clearDisplay(); question = "" }
+            }
             if !chat.status.isEmpty {
                 Text(chat.status).font(.caption2).foregroundStyle(.mint)
             }
@@ -466,14 +491,13 @@ struct ChatView: View {
             }
             if !chat.output.isEmpty { Text(chat.output) }
             if !chat.busy {
-                if let saved = chat.saved {
+                if let saved = chat.saved[subject] {
                     Section("上次暂停 · " + saved.subject.label) {
                         Text(saved.question)
                         if chat.output.isEmpty && !saved.answer.isEmpty { Text(saved.answer) }
                         if let matching = models.first(where: { $0.sha256 == saved.sha }) {
                             Button(saved.sampling > 0 ? "继续 +60 秒" : "继续作答") {
                                 modelID = matching.id
-                                subject = saved.subject
                                 chat.ask(saved.question,subject:saved.subject,model:matching,deep:saved.sampling > 0,
                                          knowledge:false,context:saved.context,kv:saved.kv,threads:saved.threads,resume:saved)
                             }
@@ -484,7 +508,7 @@ struct ChatView: View {
                                 }
                             }
                         } else { Text("请重新导入原模型") }
-                        Button("放弃进度",role:.destructive) { chat.forget() }
+                        Button("放弃本题",role:.destructive) { chat.forget(subject); question = "" }
                     }
                 } else if let model {
                     editor(model)
@@ -511,10 +535,6 @@ struct ChatView: View {
 
     @ViewBuilder private func editor(_ model: LocalModel) -> some View {
         Section {
-            Picker("模式",selection:$subject) {
-                ForEach(Subject.allCases,id:\.self) { s in Text(s.label).tag(s) }
-            }
-            .onChange(of:subject) { _,_ in chat.clearDisplay(); question = "" }
             TextField("输入问题",text:$question)
             NavigationLink("符号键盘") { SymbolPad(text:$question) }
             if model.sampling != 0 {
@@ -528,7 +548,7 @@ struct ChatView: View {
                     chat.solve(question,subject:subject,model:model,context:context,kv:Int32(kv),threads:Int32(threads))
                 }.disabled(question.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
             }
-            Button("清空对话") { chat.forget(); question = "" }
+            Button("清空本模式") { chat.forget(subject); question = "" }
         }
     }
 

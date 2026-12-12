@@ -21,9 +21,16 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m unittest discover -s tests -v
+      - run: python -m unittest discover -s training -v
+      - run: python -m unittest discover -s benchmarks -v
+      - run: python -m unittest discover -s models -v
       - run: cmake -S SharedCore -B build/core -DBUILD_TESTING=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build/core --config Release --parallel 2
       - run: ctest --test-dir build/core -C Release --output-on-failure
+      - if: runner.os == 'Linux'
+        run: python knowledge/test_knowledge.py --core build/core/libawaicore.so
+      - if: runner.os == 'Windows'
+        run: python knowledge/test_knowledge.py --core build/core/Release/awaicore.dll
       - uses: actions/upload-artifact@v6
         with:
           name: awaicore-${{ matrix.os }}

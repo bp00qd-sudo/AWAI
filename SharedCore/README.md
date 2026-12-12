@@ -40,5 +40,6 @@ Apple 默认生成静态库，其他平台默认生成动态库。可用 `-DBUIL
 ## SQLite 探针与检索
 
 - `awai_probe_sqlite()` 在内存中创建 FTS5 表，对比“高中数学函数图像”和“高中 数学 函数 图像”。原文以 `unicode61` 搜索“函数”应命中第二条，中文相邻字符二元分词后应命中两条。JSON 保留原始行号和 BM25 分数，分值较低的结果排在前面。
-- `awai_search(mode, query)` 在 12 条内置知识样例中检索，通用模式可跨学科搜索。查询按相同方式分词，最多保留 64 个不同的搜索词。返回最多三条 `hits`，并把首条文本放入 `answer`。单个汉字无法形成二元词组。样例用于检验检索流程，覆盖范围有限。
+- `awai_open_knowledge(path)` 只读打开[预建知识库](../knowledge/README.md)，返回 `ok`、`readonly` 和条目数 `count`。替换失败时保留原库。删除或移动当前文件前调用 `awai_close_knowledge()`。
+- `awai_search(mode, query)` 优先查询外库，未打开、查询失败或未命中时回退 12 条内置样例。通用模式可跨学科搜索。查询按相同方式分词，最多保留 64 个不同的搜索词。返回最多三条 `hits`，首条文本放入 `answer`，并用 `source` 区分 `external` 和 `builtin`。单个汉字无法形成二元词组。
 

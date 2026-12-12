@@ -6,12 +6,12 @@
 #define SQLITE_API static
 #define SQLITE_ENABLE_FTS5 1
 #define SQLITE_OMIT_LOAD_EXTENSION 1
-#define SQLITE_TEMP_STORE 3
+#define SQLITE_TEMP_STORE 2
 #define SQLITE_THREADSAFE 1
 #define SQLITE_DQS 0
 #if defined(__APPLE__)
-/* Only in-memory FTS indexes are used here. Disable macOS network-filesystem
- * locking and its host-identity dependency on Apple embedded targets. */
+/* Local read-only databases and in-memory FTS indexes do not need macOS
+ * network-filesystem locking or its host-identity dependency. */
 #define SQLITE_ENABLE_LOCKING_STYLE 0
 #define HAVE_GETHOSTUUID 0
 #endif
@@ -27,6 +27,74 @@
 
 const char *awai_db_version(void) { return sqlite3_libversion(); }
 int awai_db_fts5(void) { return sqlite3_compileoption_used("ENABLE_FTS5"); }
+
+/* The C++ layer serializes access, including replacement and close. */
+static sqlite3 *knowledge = NULL;
+
+void awai_db_deactivate(void) {
+    sqlite3_close(knowledge);
+    knowledge = NULL;
+}
+
+static int kb_scalar(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *q = NULL;
+    int value = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) value = sqlite3_column_int(q, 0);
+    sqlite3_finalize(q);
+    return value;
+}
+
+int awai_db_activate(const char *path) {
+    sqlite3 *db = NULL;
+    int count;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+                        NULL) != SQLITE_OK) goto fail;
+    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
+    sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, NULL);
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1024*1024);
+    if (sqlite3_exec(db, "PRAGMA query_only=ON; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;",
+                     NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_db_readonly(db, "main") != 1 ||
+        kb_scalar(db, "PRAGMA application_id") != 0x41574149 ||
+        kb_scalar(db, "PRAGMA user_version") != 1 ||
+        kb_scalar(db, "SELECT count(*) FROM cards WHERE cards MATCH '数学'") < 0)
+        goto fail;
+    count = kb_scalar(db, "SELECT count(*) FROM cards_content");
+    if (count <= 0) goto fail;
+    awai_db_deactivate();
+    knowledge = db;
+    return count;
+fail:
+    sqlite3_close(db);
+    return -1;
+}
+
+int awai_db_query(const char *subject, const char *match, AwaiCard *output) {
+    if (!knowledge) return 0;
+    sqlite3_stmt *q = NULL;
+    int n=0;
+    int rc=sqlite3_prepare_v2(knowledge,
+        "SELECT rowid, bm25(cards), body FROM cards WHERE cards MATCH ?1 "
+        "AND (?2='general' OR subject=?2) ORDER BY 2,rowid LIMIT 3", -1, &q, NULL);
+    if (rc!=SQLITE_OK || sqlite3_bind_text(q,1,match,-1,SQLITE_STATIC)!=SQLITE_OK ||
+        sqlite3_bind_text(q,2,subject,-1,SQLITE_STATIC)!=SQLITE_OK) goto fail;
+    while ((rc=sqlite3_step(q))==SQLITE_ROW && n<3) {
+        const unsigned char *body=sqlite3_column_text(q,2);
+        int len=sqlite3_column_bytes(q,2);
+        if (!body || len<1 || len>2048 || memchr(body,0,len)) goto fail;
+        output[n].hit.row=sqlite3_column_int(q,0);
+        output[n].hit.score=sqlite3_column_double(q,1);
+        memcpy(output[n].text,body,len);
+        output[n++].text[len]=0;
+    }
+    if (rc!=SQLITE_DONE) goto fail;
+    sqlite3_finalize(q);
+    return n;
+fail:
+    sqlite3_finalize(q);
+    return -1;
+}
 
 int awai_db_rank(const char *const *docs, int count, const char *match,
                  AwaiHit *out, int limit) {

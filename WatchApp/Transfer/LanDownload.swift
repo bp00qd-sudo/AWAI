@@ -17,6 +17,7 @@ struct TransferView: View {
                 TextField("文件 SHA-256", text: $digest)
                 Button("恢复测试文件摘要") { digest = TransferSpec.testDigest }
                 Picker("每块 MiB", selection: $chunkMiB) {
+                    Text("整文件").tag(0)
                     Text("32").tag(32)
                     Text("64").tag(64)
                 }
@@ -66,7 +67,7 @@ extension WatchTransfer {
         show("正在读取清单")
         Task {
             do {
-                guard TransferSpec.validDigest(expected), [32,64].contains(mib) else { throw TransferIssue("请填写完整 SHA-256") }
+                guard TransferSpec.validDigest(expected), [0,32,64].contains(mib) else { throw TransferIssue("请填写完整 SHA-256") }
                 let base = try endpoint(host)
                 let manifest = base.appendingPathComponent("manifest.json")
                     .appending(queryItems: [URLQueryItem(name: "chunk_size", value: String(mib * TransferSpec.mib))])
@@ -83,7 +84,7 @@ extension WatchTransfer {
                 }
                 let spec = try JSONDecoder().decode(TransferSpec.self, from: data)
                 try spec.validate()
-                guard spec.chunkSize == mib * TransferSpec.mib, spec.sha256 == expected else {
+                guard spec.chunkSize == (mib == 0 ? spec.size : mib * TransferSpec.mib), spec.sha256 == expected else {
                     throw TransferIssue("清单与预期摘要或分块大小不符")
                 }
                 let job = Job(id:id, spec:spec, url:base.appendingPathComponent("file"),
@@ -128,7 +129,9 @@ extension WatchTransfer {
                     guard !queued.contains(key),
                           !self.fm.fileExists(atPath:self.piece(job.id,index).path) else { continue }
                     var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData)
-                    request.setValue("bytes=" + job.spec.range(index),forHTTPHeaderField:"Range")
+                    if job.spec.chunkSize != job.spec.size {
+                        request.setValue("bytes=" + job.spec.range(index),forHTTPHeaderField:"Range")
+                    }
                     request.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
                     let task = self.background.downloadTask(with:request)
                     task.taskDescription = key
@@ -155,9 +158,12 @@ extension WatchTransfer {
             do {
                 let job = try load(id)
                 guard job.spec.chunks.indices.contains(i), let response = downloadTask.response as? HTTPURLResponse,
-                      response.url == job.url, response.statusCode == 206,
-                      response.value(forHTTPHeaderField:"Content-Range") == "bytes \(job.spec.range(i))/\(job.spec.size)" else {
-                    throw TransferIssue("服务器未按预期返回 HTTP 206 及 Content-Range")
+                      response.url == job.url else { throw TransferIssue("下载地址变化") }
+                let whole = job.spec.chunkSize == job.spec.size
+                let validRange = response.statusCode == 206 &&
+                    response.value(forHTTPHeaderField:"Content-Range") == "bytes \(job.spec.range(i))/\(job.spec.size)"
+                if !(whole && response.statusCode == 200) && !validRange {
+                    throw TransferIssue("请检查 HTTP 响应及 Content-Range")
                 }
                 try receive(location,job:job,index:i)
             } catch { failure("P7",error,["transfer_id":id.uuidString,"index":i]) }

@@ -28,6 +28,7 @@ jobs:
             --model build/models/MNN-Pocket-0.3B-Instruct-Q4_1.gguf --out build/smoke
           python benchmarks/evaluate.py report benchmarks/smoke.jsonl --out build/smoke
           python benchmarks/check_smoke.py build/smoke
+          python Engine/test_pipeline.py --engine build/host/libawaihost.so --model build/models/MNN-Pocket-0.3B-Instruct-Q4_1.gguf
       - uses: actions/upload-artifact@v6
         if: always()
         with:

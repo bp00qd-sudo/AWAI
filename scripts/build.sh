@@ -3,6 +3,7 @@
 set -eo pipefail
 variant=${1:-probe}
 mkdir -p build/{lib,reports} artifacts
+python3 knowledge/build.py knowledge/cards.tsv knowledge/awai.sqlite
 arch=(-DCMAKE_SYSTEM_NAME=watchOS -DCMAKE_OSX_SYSROOT=watchos -DCMAKE_OSX_ARCHITECTURES=arm64
       -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
       -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY="$PWD/build/lib" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)

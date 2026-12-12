@@ -44,6 +44,8 @@ targets:
     sources:
       - WatchApp
       - SharedApple
+      - path: knowledge/awai.sqlite
+        buildPhase: resources
       - path: Engine/ChatView.swift
         optional: true
       - path: models/manifest.json

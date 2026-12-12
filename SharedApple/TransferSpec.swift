@@ -40,7 +40,7 @@ struct TransferSpec: Codable, Equatable {
     }
     func validate() throws {
         guard Self.safeName(name), size > 0, size <= 4_096 * Self.mib,
-              [32, 64].contains(where: { $0 * Self.mib == chunkSize }),
+            (chunkSize == size || [32, 64].contains(where: { $0 * Self.mib == chunkSize })),
               Self.validDigest(sha256), chunks.count == (size - 1) / chunkSize + 1,
               chunks.allSatisfy(Self.validDigest) else { throw TransferIssue("文件清单无效") }
         if name == Self.testName && (size != Self.testBytes || sha256 != Self.testDigest) {

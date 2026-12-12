@@ -256,7 +256,20 @@ final class WatchTransfer: NSObject, ObservableObject, WCSessionDelegate, URLSes
               try TransferSpec.byteCount(assembly) == spec.size else { throw TransferIssue("整文件校验失败，原文件保留") }
         let folder = spec.name.lowercased().hasSuffix(".gguf") ? "Models" : "Resources"
         let target = try TransferSpec.directory(URL.applicationSupportDirectory.appendingPathComponent(folder))
-        try TransferSpec.publish(assembly, as: target.appendingPathComponent(spec.name))
+        var destination = target.appendingPathComponent(spec.name)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        if spec.name == "awai.sqlite" {
+            awai_close_knowledge()
+            defer { Lab.openKnowledge() }
+            let meta = Lab.decode(awai_open_knowledge(assembly.path))
+            guard meta["ok"] as? Bool == true else { throw TransferIssue("知识库格式不兼容") }
+            awai_close_knowledge()
+            try TransferSpec.publish(assembly, as: destination)
+        } else {
+            try TransferSpec.publish(assembly, as: destination)
+        }
+        try destination.setResourceValues(values)
     }
     private func finish(_ job: Job) {
         var details = job.details

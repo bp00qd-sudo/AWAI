@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import ssl
@@ -58,6 +57,8 @@ def manifests(path):
     for n in sizes:
         results[n] = dict(name=path.name, size=size, sha256=whole.hexdigest(),
                           chunk_size=n, chunks=parts[n])
+    results[0] = dict(name=path.name, size=size, sha256=whole.hexdigest(),
+                      chunk_size=size, chunks=[whole.hexdigest()])
     return results
 
 
@@ -76,7 +77,7 @@ def make_server(path, address):
             url = urlsplit(self.path)
             if url.path == '/manifest.json':
                 width = parse_qs(url.query).get('chunk_size', ['33554432'])[0]
-                if width not in ('33554432', '67108864'):
+                if width not in ('0', '33554432', '67108864'):
                     return self.send_error(400)
                 packet = json.dumps(index[int(width)], separators=(',', ':')).encode()
                 self.send_response(200)

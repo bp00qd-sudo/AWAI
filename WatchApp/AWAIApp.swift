@@ -25,6 +25,7 @@ struct AWAIApp: App {
             }
             .onAppear {
                 WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
+                Lab.openKnowledge()
                 WatchTransfer.shared.start()
                 WatchTransfer.shared.setActive(phase == .active)
                 ProbeLog.shared.write(item:"P5",status:"event",details:["launch":true])
@@ -44,6 +45,17 @@ struct AWAIApp: App {
 }
 
 enum Lab {
+    static func openKnowledge() {
+        let custom = URL.applicationSupportDirectory.appendingPathComponent("Resources/awai.sqlite")
+        let bundled = Bundle.main.url(forResource:"awai",withExtension:"sqlite")
+        for url in [Optional(custom),bundled].compactMap({$0}) where FileManager.default.fileExists(atPath:url.path) {
+            let meta = decode(awai_open_knowledge(url.path))
+            if meta["ok"] as? Bool == true {
+                ProbeLog.shared.write(item:"P4",status:"event",details:meta)
+                break
+            }
+        }
+    }
     static var now: Double { ProcessInfo.processInfo.systemUptime }
     static let minRAM: UInt64 = 64*1024*1024
 

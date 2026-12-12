@@ -7,12 +7,14 @@
 #include <cstring>
 #include <iomanip>
 #include <locale>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 using std::string;
+std::mutex knowledgeLock;
 
 char *copy(const string &s) {
     char *p = static_cast<char *>(std::malloc(s.size() + 1));
@@ -167,6 +169,25 @@ string probe() {
 string search(const string &mode, const string &s) {
     const string match = tokenize(s,true);
     if (match.empty()) return response({"no_search_terms",{}});
+    AwaiCard external[3];
+    int found;
+    {
+        std::lock_guard<std::mutex> lock(knowledgeLock);
+        found = awai_db_query(mode.c_str(),match.c_str(),external);
+        if (found < 0) awai_db_deactivate();
+    }
+    if (found > 0) {
+        std::ostringstream os;
+        os.imbue(std::locale::classic());
+        os << "{\"ok\":true,\"tool\":\"fts5\",\"source\":\"external\",\"answer\":"
+           << quote(external[0].text) << ",\"hits\":[";
+        for (int i=0; i<found; ++i) {
+            if (i) os << ',';
+            os << "{\"row\":" << external[i].hit.row << ",\"bm25\":" << external[i].hit.score
+               << ",\"text\":" << quote(external[i].text) << "}";
+        }
+        return os.str()+"]}";
+    }
     std::vector<string> text, indexed;
     for (auto &doc : examples) {
         if (mode != "general" && mode != doc.mode) continue;
@@ -177,7 +198,7 @@ string search(const string &mode, const string &s) {
     int n = rank(indexed, match, hits, 3);
     if (n < 0) return response({"sqlite_error",{}});
     std::ostringstream os;
-    os << "{\"ok\":" << (n ? "true" : "false") << ",\"tool\":\"fts5\",\"answer\":"
+    os << "{\"ok\":" << (n ? "true" : "false") << ",\"source\":\"builtin\",\"tool\":\"fts5\",\"answer\":"
        << quote(n ? text.at(hits[0].row - 1) : "") << ",\"hits\":" << ranked(hits,n,text) << "}";
     return os.str();
 }
@@ -198,3 +219,24 @@ extern "C" char *awai_probe_sqlite(void) {
     try { return copy(probe()); } catch (...) { return nullptr; }
 }
 extern "C" void awai_free(char *p) { std::free(p); }
+
+extern "C" char *awai_open_knowledge(const char *path) {
+    try {
+        std::lock_guard<std::mutex> lock(knowledgeLock);
+        int count = path && *path ? awai_db_activate(path) : -1;
+        if (count < 1) return copy(response({"invalid_knowledge",{}}));
+        return copy("{\"ok\":true,\"readonly\":true,\"count\":"+std::to_string(count)+"}");
+    } catch (...) { return nullptr; }
+}
+
+extern "C" void awai_close_knowledge(void) {
+    std::lock_guard<std::mutex> lock(knowledgeLock);
+    awai_db_deactivate();
+}
+
+extern "C" char *awai_index_terms(const char *text) {
+    try {
+        if (!text || std::strlen(text)>4096) return copy(response({"invalid_input",{}}));
+        return copy(response({"bigrams",tokenize(text)}));
+    } catch (...) { return nullptr; }
+}
