@@ -1,0 +1,290 @@
+#include "awai_engine.h"
+#include "llama.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#ifdef __APPLE__
+#include <os/proc.h>
+#endif
+
+namespace {
+constexpr uint64_t MiB = 1024 * 1024;
+constexpr int batchSize = 32;
+thread_local char lastError[256] = {};
+std::once_flag initialized;
+std::mutex logMutex;
+std::string loadLog;
+
+void require(bool ok, const char *what) {
+    if (!ok) throw std::runtime_error(what);
+}
+
+void setError(const char *what) {
+    std::snprintf(lastError, sizeof lastError, "%s", what);
+}
+
+void logger(ggml_log_level, const char *text, void *) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(logMutex);
+        if (text && loadLog.size() < 65536) loadLog.append(text, std::min<size_t>(std::strlen(text), 65536 - loadLog.size()));
+    } catch (...) {}
+}
+
+void checkMemory() {
+    require(awai_available() >= 64 * MiB, "可用内存不足 64 MiB，请缩短上下文或换小模型。");
+}
+} // namespace
+
+const char *awai_error() { return lastError; }
+const char *awai_load_log() { return loadLog.c_str(); }
+uint64_t awai_available() {
+#ifdef __APPLE__
+    return os_proc_available_memory();
+#else
+    // Only used for desktop validation. Never invent a watch memory reading.
+    return UINT64_MAX;
+#endif
+}
+
+struct awai_engine {
+    llama_model *model = nullptr;
+    llama_context *ctx = nullptr;
+    llama_batch_ext *batch = nullptr;
+    llama_sampler *sampler = nullptr;
+    const llama_vocab *vocab = nullptr;
+    std::vector<llama_token> tokens;
+    std::string answer;
+    awai_metrics m{};
+    int capacity = 0, maxOutput = 0;
+    uint64_t loadMin = UINT64_MAX;
+
+    ~awai_engine() {
+        if (sampler) llama_sampler_free(sampler);
+        if (batch) llama_batch_ext_free(batch);
+        if (ctx) llama_free(ctx);
+        if (model) llama_model_free(model);
+    }
+
+    bool room() {
+        const auto now = awai_available();
+        m.available_min = std::min(m.available_min, now);
+        return now >= 64 * MiB;
+    }
+
+    std::vector<llama_token> tokenize(const char *s) const {
+        require(s && *s && std::strlen(s) <= 32768, "输入为空或过长。");
+        std::vector<llama_token> ids(capacity);
+        const int n = llama_tokenize(vocab, s, int(std::strlen(s)), ids.data(), capacity, false, true);
+        require(n > 0 && n <= capacity, "题目超出上下文。请缩短题目或关闭知识补充。");
+        ids.resize(n);
+        return ids;
+    }
+
+    void append(llama_token id) {
+        require(id >= 0 && id < llama_vocab_n_tokens(vocab), "无效的 token ID。");
+        char piece[1024];
+        const int n = llama_token_to_piece(vocab, id, piece, sizeof piece, 0, true);
+        require(n >= 0, "无法解码文本片段。");
+        if (m.thinking) {
+            if (std::string(piece, n) == "</think>") m.thinking = false;
+        } else {
+            answer.append(piece, n);
+        }
+        tokens.push_back(id);
+        ++m.generated;
+    }
+
+    void configureSampler(int sampling, int count) {
+        if (sampler) llama_sampler_free(sampler);
+        sampler = nullptr;
+        if (!sampling) {
+            sampler = llama_sampler_init_greedy();
+        } else {
+            sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            if (sampling == 2) llama_sampler_chain_add(sampler, llama_sampler_init_penalties(
+                llama_vocab_n_tokens(vocab), capacity, 1.0f, 0.0f, 1.5f));
+            llama_sampler_chain_add(sampler, llama_sampler_init_top_k(20));
+            llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.95f, 1));
+            llama_sampler_chain_add(sampler, llama_sampler_init_temp(sampling == 1 ? 0.6f : 1.0f));
+            // A restarted sampling session has a new deterministic stream.
+            llama_sampler_chain_add(sampler, llama_sampler_init_dist(1729u + count));
+        }
+        require(sampler, "采样器初始化失败。");
+    }
+
+    void start(const char *prompt, int maxOut, int sampling, bool reuse, const int32_t *resume, int count) {
+        checkMemory();
+        auto ids = tokenize(prompt);
+        require(count >= 0 && count <= capacity && (!count || resume), "无效的恢复记录。");
+        require(sampling >= 0 && sampling <= 2, "无效的采样模式。");
+        maxOutput = maxOut > 0 ? maxOut : capacity - int(ids.size());
+        require(maxOutput > 0 && maxOutput <= capacity - int(ids.size()) && maxOutput >= count &&
+                (!sampling || maxOutput > 136), "剩余上下文不足，请缩短题目或关闭知识补充。");
+        int cached = 0;
+        if (reuse) {
+            const int bound = std::min(m.processed, int(ids.size()) - 1);
+            while (cached < bound && tokens[cached] == ids[cached]) ++cached;
+        }
+        auto memory = llama_get_memory(ctx);
+        if (!cached || !llama_memory_seq_rm(memory, 0, cached, -1) ||
+                llama_memory_seq_pos_max(memory, 0) != cached - 1) {
+            llama_memory_clear(memory, true);
+            cached = 0;
+        }
+        const int threads = m.threads;
+        m = {};
+        m.threads = threads;
+        m.available_min = std::min(loadMin, awai_available());
+        loadMin = UINT64_MAX;
+        m.processed = m.cached = cached;
+        m.input_count = int(ids.size());
+        m.thinking = sampling != 0;
+        tokens = std::move(ids);
+        answer.clear();
+        configureSampler(sampling, count);
+        for (int i = 0; i < count; ++i) {
+            append(resume[i]);
+            llama_sampler_accept(sampler, resume[i]);
+        }
+        llama_perf_context_reset(ctx);
+    }
+
+    int step(int threads, bool finish) {
+        require(sampler && threads >= 1 && threads <= 2, "引擎未就绪。");
+        require(room(), "内存余量过低，已暂停。");
+        if (m.generated >= maxOutput) return 2;
+        if (m.threads != threads) {
+            llama_set_n_threads(ctx, threads, threads);
+            m.threads = threads;
+        }
+        if (m.thinking && (finish || maxOutput - m.generated <= 136)) {
+            const auto close = tokenize("</think>\n\n");
+            require(int(close.size()) + 128 <= maxOutput - m.generated, "无法保留完整答案空间。");
+            for (auto t : close) append(t);
+            m.thinking = false;
+            m.forced_end = true;
+        }
+        const int total = int(tokens.size());
+        const int end = std::min(m.processed + batchSize, total);
+        require(end > m.processed && end <= capacity, "上下文位置无效。");
+        llama_batch_ext_clear(batch);
+        for (llama_pos p = m.processed; p < end; ++p) {
+            const auto idx = llama_batch_ext_add_token(batch, 0, tokens[p]);
+            require(idx >= 0 && llama_batch_ext_set_pos(batch, idx, &p) &&
+                    llama_batch_ext_set_output_logits(batch, idx, p == total - 1), "构建微批次失败。");
+        }
+        require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, "模型计算失败。");
+        m.processed = end;
+        require(room(), "微批次后内存余量过低，已暂停。");
+        if (end != total) return 0;
+        const auto token = llama_sampler_sample(sampler, ctx, -1);
+        require(token != LLAMA_TOKEN_NULL, "采样失败。");
+        if (llama_vocab_is_eog(vocab, token)) return 1;
+        append(token);
+        return m.generated >= maxOutput ? 2 : 0;
+    }
+};
+
+awai_engine *awai_open(const char *path, int32_t capacity, int32_t kv, int32_t threads) try {
+    setError("");
+    require(path && (capacity == 512 || capacity == 1024 || capacity == 2048) &&
+            kv >= 0 && kv <= 2 && threads >= 1 && threads <= 2, "模型配置无效。");
+    checkMemory();
+    loadLog.clear();
+    std::call_once(initialized, [] { llama_log_set(logger, nullptr); llama_backend_init(); });
+    auto e = std::make_unique<awai_engine>();
+    e->capacity = capacity;
+    e->m.threads = threads;
+    e->loadMin = awai_available();
+    auto mp = llama_model_default_params();
+    mp.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mp.n_gpu_layers = 0;
+    mp.use_extra_bufts = false;
+    mp.progress_callback_user_data = e.get();
+    mp.progress_callback = [](float, void *data) {
+        auto &low = static_cast<awai_engine *>(data)->loadMin;
+        low = std::min(low, awai_available());
+        return low >= 64 * MiB;
+    };
+    e->model = llama_model_load_from_file(path, mp);
+    checkMemory();
+    require(e->model, "GGUF 加载失败，请检查引擎日志。");
+    e->vocab = llama_model_get_vocab(e->model);
+    require(e->vocab, "模型没有可用的分词器。");
+    auto cp = llama_context_default_params();
+    cp.n_ctx = capacity;
+    cp.n_batch = cp.n_ubatch = batchSize;
+    cp.n_threads = cp.n_threads_batch = threads;
+    cp.n_seq_max = cp.n_outputs_max = cp.n_outputs_max_per_seq = 1;
+    cp.no_perf = false;
+    cp.type_k = cp.type_v = kv == 2 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    cp.flash_attn_type = kv == 0 ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    e->ctx = llama_init_from_model(e->model, cp);
+    checkMemory();
+    require(e->ctx && llama_n_ctx_seq(e->ctx) >= uint32_t(capacity), "模型上下文初始化失败。");
+    e->batch = llama_batch_ext_init(e->ctx);
+    require(e->batch, "微批次初始化失败。");
+    e->loadMin = std::min(e->loadMin, awai_available());
+    return e.release();
+} catch (const std::exception &ex) { setError(ex.what()); return nullptr; }
+
+void awai_close(awai_engine *e) { delete e; }
+bool awai_start(awai_engine *e, const char *prompt, int32_t maxOut, int32_t sampling,
+                bool reuse, const int32_t *resume, int32_t count) try {
+    require(e, "引擎未加载。");
+    e->start(prompt, maxOut, sampling, reuse, resume, count);
+    return true;
+} catch (const std::exception &ex) { setError(ex.what()); return false; }
+
+int32_t awai_step(awai_engine *e, int32_t threads, bool finish) try {
+    require(e, "引擎未加载。");
+    return e->step(threads, finish);
+} catch (const std::exception &ex) { setError(ex.what()); return -1; }
+
+awai_metrics awai_stats(const awai_engine *e) {
+    if (!e) return {};
+    auto stats = e->m;
+    const auto perf = llama_perf_context(e->ctx);
+    stats.prefill_ms = perf.t_p_eval_ms;
+    stats.eval_ms = perf.t_eval_ms;
+    return stats;
+}
+
+const int32_t *awai_output(const awai_engine *e) {
+    return e && e->m.generated ? e->tokens.data() + e->m.input_count : nullptr;
+}
+const char *awai_answer(const awai_engine *e) { return e ? e->answer.c_str() : ""; }
+
+// No full-size byte array is allocated in this bridge. Gate the optional file path
+// on two state copies plus scratch space and leave the token journal intact.
+bool awai_save(awai_engine *e, const char *path) try {
+    if (!e || !path || !e->m.processed || e->m.processed >= int(e->tokens.size()) || !e->room()) return false;
+    const size_t size = llama_state_seq_get_size(e->ctx, 0);
+    if (!size || size > 128 * MiB || awai_available() < 48 * MiB + 2 * size) return false;
+    return llama_state_seq_save_file(e->ctx, path, 0, e->tokens.data(), e->m.processed) != 0 && e->room();
+} catch (...) { return false; }
+
+bool awai_restore(awai_engine *e, const char *path) try {
+    if (!e || !path || !e->room()) return false;
+    std::unique_ptr<FILE, decltype(&std::fclose)> f(std::fopen(path, "rb"), &std::fclose);
+    if (!f || std::fseek(f.get(), 0, SEEK_END)) return false;
+    const auto size = std::ftell(f.get());
+    if (size <= 0 || uint64_t(size) > 128 * MiB || awai_available() < 48 * MiB + 2 * uint64_t(size)) return false;
+    std::vector<llama_token> saved(e->capacity);
+    size_t count = 0;
+    if (llama_state_seq_load_file(e->ctx, path, 0, saved.data(), saved.size(), &count) &&
+        count > 0 && count < e->tokens.size() && std::equal(saved.begin(), saved.begin() + count, e->tokens.begin()) &&
+        llama_memory_seq_pos_max(llama_get_memory(e->ctx), 0) == int(count) - 1 && e->room()) {
+        e->m.processed = int(count);
+        return true;
+    }
+    llama_memory_clear(llama_get_memory(e->ctx), true);
+    e->m.processed = e->m.cached = 0;
+    return false;
+} catch (...) { return false; }

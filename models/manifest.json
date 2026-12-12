@@ -1,0 +1,32 @@
+[
+  {
+    "id":"qwen25","name":"Qwen2.5 0.5B Q4","family":"qwen25",
+    "repo":"Qwen/Qwen2.5-0.5B-Instruct-GGUF","revision":"9217f5db79a29953eb74d5343926648285ec7e67",
+    "filename":"qwen2.5-0.5b-instruct-q4_k_m.gguf","size":491400032,
+    "sha256":"74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+  },
+  {
+    "id":"mnn","name":"MNN 0.3B QAT","family":"mnn",
+    "repo":"taobao-mnn/MNN-Pocket-0.3B-GGUF","revision":"791b7e92fa790a5ca5bbd7604feb1ce1d2429d14",
+    "filename":"MNN-Pocket-0.3B-Instruct-Q4_1.gguf","size":191896672,
+    "sha256":"a281c127e388b16537fd3f5d31ab32d3f87739e6dc514ac1093c80d9eac8d097"
+  },
+  {
+    "id":"qwen3","name":"Qwen3 0.6B Q4","family":"qwen3",
+    "repo":"unsloth/Qwen3-0.6B-GGUF","revision":"50968a4468ef4233ed78cd7c3de230dd1d61a56b",
+    "filename":"Qwen3-0.6B-Q4_K_M.gguf","size":396705472,
+    "sha256":"ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"
+  },
+  {
+    "id":"qwen35-q3","name":"Qwen3.5 0.8B Q3","family":"qwen35",
+    "repo":"unsloth/Qwen3.5-0.8B-GGUF","revision":"6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "filename":"Qwen3.5-0.8B-Q3_K_M.gguf","size":470167808,
+    "sha256":"c49ad509cd0a3f8584c4eff50d84202336bf9475b8a724c89f4061687c1fb510"
+  },
+  {
+    "id":"qwen35-q4","name":"Qwen3.5 0.8B Q4","family":"qwen35",
+    "repo":"unsloth/Qwen3.5-0.8B-GGUF","revision":"6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "filename":"Qwen3.5-0.8B-Q4_K_M.gguf","size":532517120,
+    "sha256":"bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517"
+  }
+]

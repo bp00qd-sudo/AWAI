@@ -1,0 +1,504 @@
+#if AWAI_ENGINE
+import SwiftUI
+import Foundation
+import CryptoKit
+import WatchKit
+
+private enum Subject: String, CaseIterable, Codable {
+    case math, physics, chemistry, biology, general
+    var label: String {
+        switch self {
+        case .math: return "数学"
+        case .physics: return "物理"
+        case .chemistry: return "化学"
+        case .biology: return "生物"
+        case .general: return "通用"
+        }
+    }
+    var prompt: String {
+        switch self {
+        case .math: return "高考数学。检查定义域与解，列关键算式。"
+        case .physics: return "高考物理。说明适用条件、方向与单位。"
+        case .chemistry: return "高考化学。核对元素、电荷守恒与反应条件。"
+        case .biology: return "高考生物。用教材术语，区分结论与依据。"
+        case .general: return "日常对话与通用问答。无法离线核实的信息要说明。"
+        }
+    }
+}
+
+private func resource<T: Decodable>(_ name: String) throws -> T {
+    guard let url = Bundle.main.url(forResource: name, withExtension: "json") else {
+        throw TransferIssue("安装包缺少 \(name).json")
+    }
+    return try JSONDecoder().decode(T.self, from: Data(contentsOf: url))
+}
+
+private struct LocalModel: Decodable, Identifiable {
+    let id, name, family, filename, sha256: String
+    let size: Int
+    var url: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("Models").appendingPathComponent(filename)
+    }
+    var installed: Bool { (try? TransferSpec.byteCount(url)) == size }
+    var sampling: Int32 { family == "qwen35" ? 2 : (family == "qwen3" ? 1 : 0) }
+
+    func format(_ input: String, subject: Subject, deep: Bool, previous: String = "",
+                knowledge: Bool = false, benchmark: Bool = false) -> String {
+        func plain(_ s: String) -> String {
+            s.replacingOccurrences(of: "<|", with: "＜|")
+                .replacingOccurrences(of: "<think>", with: "＜think＞")
+                .replacingOccurrences(of: "</think>", with: "＜/think＞")
+        }
+        var instruction = "请用中文简答，先给结论。条件不足请说明。"
+        if !benchmark { instruction += subject.prompt }
+        var prompt = "<|im_start|>system\n\(instruction)<|im_end|>\n"
+        if !previous.isEmpty {
+            prompt += "<|im_start|>user\n上一轮内容\n\(plain(previous))<|im_end|>\n"
+        }
+        var context = ""
+        if knowledge && subject != .general {
+            let json = Lab.decode(awai_search(subject.rawValue, input))
+            if json["ok"] as? Bool == true, let card = json["answer"] as? String {
+                context = "可参考本地知识（无关则忽略）\n\(plain(String(card.prefix(120))))\n"
+            }
+        }
+        prompt += "<|im_start|>user\n\(context)\(plain(input))<|im_end|>\n<|im_start|>assistant\n"
+        if sampling != 0 {
+            if !deep { prompt += "<think>\n\n</think>\n\n" }
+            else if family == "qwen35" { prompt += "<think>\n" }
+        }
+        return prompt
+    }
+}
+
+private struct BenchQuestion: Decodable {
+    let id, text, reference: String
+    let short: Bool
+    let subject: Subject
+}
+
+private struct Request: Codable {
+    let subject: Subject
+    let question, prompt, sha: String
+    let context, sampling, kv, threads, limit: Int32
+    var tokens: [Int32] = []
+    var answer = ""
+    var binaryDigest: String?
+    var build = (Bundle.main.object(forInfoDictionaryKey:"AWAIRevision") as? String ?? "local")
+    var snapshotThreads: Int32?
+    var snapshotVersion: String?
+    static let snapshotABI = "bbad387c-aw1"
+    static var journal: URL { URL.applicationSupportDirectory.appendingPathComponent("chat.json") }
+    static var binary: URL { URL.applicationSupportDirectory.appendingPathComponent("chat.kv") }
+    static func read() -> Self? {
+        guard let count = try? TransferSpec.byteCount(journal), count < 512_000,
+              let data = try? Data(contentsOf: journal) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+    func persist() throws {
+        try JSONEncoder().encode(self).write(to: Self.journal, options: .atomic)
+    }
+    static func clear() {
+        try? FileManager.default.removeItem(at: journal)
+        try? FileManager.default.removeItem(at: binary)
+    }
+}
+
+// The only decoder queue owns all calls across the C interface, including unloads.
+private final class ChatRunner: ObservableObject, @unchecked Sendable {
+    static let shared = ChatRunner()
+    @Published private(set) var busy = false
+    @Published private(set) var output = ""
+    @Published private(set) var status = ""
+    @Published private(set) var saved: Request? = Request.read()
+    @Published private(set) var thinking = false
+    @Published private(set) var testing = false
+    private let worker = DispatchQueue(label: "AWAI.decode", qos: .userInitiated)
+    private let lock = NSLock()
+    private var pause = false, finish = false
+    private var engine: OpaquePointer?
+    private var loaded = ""
+    private var previous: [Subject:String] = [:]
+    private let log = ProbeLog.shared
+    private var thermal: ProcessInfo.ThermalState { ProcessInfo.processInfo.thermalState }
+    private var shouldPause: Bool { lock.withLock { pause } }
+    private var shouldFinish: Bool { lock.withLock { finish } }
+    private var error: TransferIssue { TransferIssue(String(cString: awai_error())) }
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
+
+    func stop() { lock.withLock { pause = true } }
+    func conclude() { lock.withLock { finish = true } }
+    func forget() {
+        guard !busy else { return }
+        saved = nil
+        output = ""
+        status = ""
+        Request.clear()
+        worker.async { self.previous.removeAll(); self.release() }
+    }
+    func clearDisplay() {
+        if !busy { output = ""; status = "" }
+    }
+    func unload() {
+        stop()
+        worker.async { self.release() }
+    }
+    private func release() {
+        if let engine { awai_close(engine) }
+        engine = nil
+        loaded = ""
+    }
+    private func publish(_ text: String, answer: String? = nil, thinking: Bool = false) {
+        DispatchQueue.main.sync {
+            self.status = text
+            if let answer { self.output = answer }
+            self.thinking = thinking
+        }
+    }
+    private func hash(_ path: URL) throws -> String {
+        let f = try FileHandle(forReadingFrom: path)
+        defer { try? f.close() }
+        var h = SHA256()
+        try TransferSpec.stream(f, bytes: TransferSpec.byteCount(path)) { data in
+            guard !self.shouldPause && self.thermal != .critical else { throw TransferIssue("校验已暂停") }
+            h.update(data: data)
+        }
+        return TransferSpec.hex(h.finalize())
+    }
+    private func load(_ model: LocalModel, _ r: Request) throws -> OpaquePointer {
+        guard r.sha == model.sha256, model.installed else { throw TransferIssue("请先导入匹配的 GGUF 文件") }
+        let attr = try FileManager.default.attributesOfItem(atPath: model.url.path)
+        let inode = (attr[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        let key = "\(r.sha)/\(r.context)/\(r.kv)/\(r.threads)/\(inode)"
+        if let engine, loaded == key { return engine }
+        release()
+        publish("校验 \(model.name)")
+        guard try hash(model.url) == model.sha256 else { throw TransferIssue("模型 SHA-256 不匹配") }
+        guard !shouldPause, thermal != .critical else { throw TransferIssue("加载已暂停") }
+        publish("加载本地模型…")
+        let start = now
+        let ptr = awai_open(model.url.path, r.context, r.kv, thermal == .serious ? 1 : r.threads)
+        log.write(item:"engine", status:"event", details:[
+            "sha256":model.sha256, "context":r.context, "kv":r.kv, "threads":r.threads,
+            "load_seconds":now - start, "log":String(cString:awai_load_log()), "stats":Lab.stats()
+        ])
+        guard let ptr else { throw error }
+        loaded = key
+        engine = ptr
+        return ptr
+    }
+
+    private func saveSnapshot(_ ptr: OpaquePointer, _ r: inout Request) throws {
+        let temp = URL.applicationSupportDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard !shouldPause, thermal != .critical, awai_save(ptr, temp.path) else { return }
+        let f = try FileHandle(forWritingTo:temp)
+        try f.synchronize()
+        try f.close()
+        let digest = try hash(temp)
+        try TransferSpec.publish(temp, as: Request.binary)
+        r.binaryDigest = digest
+        r.snapshotThreads = awai_stats(ptr).threads
+        r.snapshotVersion = Request.snapshotABI
+        try r.persist()
+    }
+
+    private func run(_ model: LocalModel, _ request: Request, bench: BenchQuestion? = nil,
+                     warm: Bool = false, start: Double) throws -> (result:String, details:[String:Any]) {
+        var r = request
+        let ptr = try load(model,r)
+        let isTest = bench != nil
+        let result = r.tokens.withUnsafeBufferPointer { ids in
+            awai_start(ptr, r.prompt, r.limit, r.sampling, warm, ids.baseAddress, Int32(ids.count))
+        }
+        guard result else { throw error }
+        var stats = awai_stats(ptr)
+        let lengthOK = bench.map { $0.short ? stats.input_count <= 128 :
+            (129...320).contains(stats.input_count) } ?? true
+        var restored = false
+        if let digest = r.binaryDigest, r.snapshotThreads == stats.threads,
+           r.build == (Bundle.main.object(forInfoDictionaryKey:"AWAIRevision") as? String ?? "local"),
+           r.snapshotVersion == Request.snapshotABI, !shouldPause,
+           (try? hash(Request.binary)) == digest {
+            restored = awai_restore(ptr, Request.binary.path)
+        }
+        r.binaryDigest = nil
+        if !isTest { try r.persist() }
+        let segment = now
+        var outcome = "paused"
+        var code: Int32 = 0
+        var shown = r.answer
+        var reduced = false
+        let budget = r.sampling != 0 || bench?.short == false ? 60.0 : 20.0
+        while !shouldPause && thermal != .critical && now - segment < budget {
+            let threads: Int32 = thermal == .serious ? 1 : r.threads
+            if threads < r.threads { reduced = true }
+            code = awai_step(ptr, threads, shouldFinish)
+            guard code >= 0 else { throw error }
+            stats = awai_stats(ptr)
+            if let ids = awai_output(ptr), stats.generated > r.tokens.count {
+                r.tokens = Array(UnsafeBufferPointer(start:ids, count:Int(stats.generated)))
+                if let text = String(validatingUTF8: awai_answer(ptr)) { r.answer = text }
+                if !isTest { try r.persist() }
+            }
+            let progress = stats.thinking ? "思考中" : "作答中"
+            let label = bench.map { "\($0.id) / 40" } ?? progress
+            if r.answer != shown || stats.generated % 4 == 0 {
+                publish("\(label) · \(stats.generated)", answer:r.answer, thinking:stats.thinking)
+                shown = r.answer
+            }
+            if code == 1 { outcome = "eog"; break }
+            if code == 2 { outcome = "truncated"; break }
+        }
+        if code == 0 {
+            if thermal == .critical { outcome = "critical" }
+            else if shouldPause { outcome = "interrupted" }
+            else { outcome = "timeout" }
+        }
+        let complete = code == 1 && !stats.thinking && !r.answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        publish(complete ? "已完成" : (code == 0 ? "已暂停" : "未获得完整回答"), answer:r.answer)
+        let seconds = now - start
+        var details: [String:Any] = [
+            "seconds":seconds, "complete":complete, "outcome":outcome, "model_sha256":model.sha256,
+            "input_tokens":stats.input_count, "generated":stats.generated,
+            "cached":stats.cached, "expected_warm":warm, "restored":restored,
+            "ctx":r.context, "threads":stats.threads, "reduced_threads":reduced,
+            "kv":r.kv, "sampling":r.sampling, "forced_end":stats.forced_end,
+            "available_min":stats.available_min, "stats":Lab.stats(),
+            "prefill_ms":stats.prefill_ms, "eval_ms":stats.eval_ms
+        ]
+        if let bench {
+            details["short"] = bench.short
+            details["length_ok"] = lengthOK
+            details["answer"] = r.answer
+            details["reference"] = bench.reference
+            details["prompt_hash"] = TransferSpec.hex(SHA256.hash(data:Data(r.prompt.utf8)))
+            details["battery"] = DispatchQueue.main.sync { WKInterfaceDevice.current().batteryLevel }
+        } else if code == 0 {
+            if !shouldPause && thermal != .critical { try? saveSnapshot(ptr, &r) }
+        } else {
+            Request.clear()
+            if complete { previous[r.subject] = String("问：\(r.question)\n答：\(r.answer)".prefix(180)) }
+        }
+        return (outcome, details)
+    }
+
+    private func launch(test:Bool = false, _ job:@escaping () throws -> Void) {
+        guard !busy else { return }
+        lock.withLock { pause = false; finish = false }
+        busy = true
+        testing = test
+        status = "准备中…"
+        output = ""
+        worker.async {
+            do {
+                try job()
+            } catch {
+                self.release()
+                self.publish(error.localizedDescription)
+            }
+            let checkpoint = Request.read()
+            DispatchQueue.main.async {
+                self.saved = checkpoint
+                self.thinking = false
+                self.busy = false
+                self.testing = false
+            }
+        }
+    }
+    func ask(_ question:String, subject:Subject, model:LocalModel, deep:Bool, knowledge:Bool,
+             context:Int32, kv:Int32, threads:Int32, resume:Request? = nil, end:Bool = false) {
+        let start = now
+        launch {
+            self.lock.withLock { self.finish = end }
+            let sampling = deep ? model.sampling : 0
+            let prompt = model.format(question, subject:subject, deep:deep,
+                                      previous:self.previous[subject] ?? "", knowledge:knowledge)
+            let r = resume ?? Request(subject:subject, question:question, prompt:prompt,
+                sha:model.sha256, context:context, sampling:sampling, kv:kv, threads:threads,
+                limit:sampling > 0 ? 0 : 96)
+            let item = "chat-" + UUID().uuidString
+            self.log.write(item:item,status:"started")
+            do {
+                let reply = try self.run(model,r,start:start)
+                self.log.write(item:item, status:"completed", details:reply.details)
+            } catch {
+                self.log.write(item:item,status:"failed",details:["error":error.localizedDescription])
+                throw error
+            }
+        }
+    }
+
+    func benchmark(model:LocalModel, context:Int32, kv:Int32, threads:Int32) {
+        launch(test:true) {
+            let questions:[BenchQuestion] = try resource("benchmark")
+            guard questions.count == 40, questions.filter({ $0.short }).count == 30 else {
+                throw TransferIssue("测试题集不完整")
+            }
+            self.log.newRun()
+            self.release()
+            var durations = [Double]()
+            var badLengths = 0, misses = 0
+            for (i,q) in questions.enumerated() {
+                if self.shouldPause || self.thermal == .critical { throw TransferIssue("基准已中断，请另开实验") }
+                let start = self.now
+                let prompt = model.format(q.text, subject:q.subject, deep:false, benchmark:true)
+                let r = Request(subject:q.subject, question:q.text, prompt:prompt, sha:model.sha256,
+                    context:context, sampling:0, kv:kv, threads:threads, limit:q.short ? 96 : 160)
+                self.log.write(item:q.id,status:"started",details:["short":q.short])
+                do {
+                    let trial = try self.run(model,r,bench:q,warm:i >= 10,start:start)
+                    let d = trial.details
+                    if d["length_ok"] as? Bool != true { badLengths += 1 }
+                    if i >= 10 && (d["cached"] as? Int32 ?? 0) == 0 { misses += 1 }
+                    if q.short {
+                        durations.append(d["complete"] as? Bool == true ?
+                            (d["seconds"] as? Double ?? .infinity) : .infinity)
+                    }
+                    self.log.write(item:q.id,status:"completed",details:d)
+                } catch {
+                    self.log.write(item:q.id,status:"failed",
+                                   details:["short":q.short, "error":error.localizedDescription])
+                    throw error
+                }
+            }
+            let p90 = durations.sorted()[26]
+            let time = p90.isFinite ? String(format:"%.1f 秒",p90) : "未达标"
+            self.publish("短题 P90 \(time) · 长度异常 \(badLengths) · 热前缀未命中 \(misses)")
+        }
+    }
+}
+
+struct ChatView: View {
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject private var chat = ChatRunner.shared
+    @State private var subject: Subject = .math
+    @State private var question = ""
+    @State private var models: [LocalModel] = []
+    @AppStorage("chatModel") private var modelID = "qwen25"
+    @State private var deep = false
+    @State private var knowledge = true
+    @State private var capacity = 1024
+    @State private var threads = 2
+    @State private var kv = 0
+    @State private var confirmTest = false
+    @State private var resourceError = ""
+    private var model:LocalModel? { models.first { $0.id == modelID } }
+    private var context: Int32 { Int32(model?.family == "qwen3" ? min(1024,capacity) : capacity) }
+
+    private func submit(_ saved:Request? = nil, end:Bool = false) {
+        guard let model else { return }
+        chat.ask(question, subject:subject, model:model, deep:deep, knowledge:knowledge,
+                 context:context, kv:Int32(kv), threads:Int32(threads), resume:saved, end:end)
+    }
+    private func refresh() {
+        do {
+            let list:[LocalModel] = try resource("manifest")
+            models = list.filter { $0.installed }
+            if model == nil { modelID = models.first?.id ?? "qwen25" }
+            resourceError = ""
+        } catch { resourceError = error.localizedDescription }
+    }
+    var body: some View {
+        List {
+            if !chat.status.isEmpty {
+                Text(chat.status).font(.caption2).foregroundStyle(.mint)
+            }
+            if chat.busy {
+                if chat.thinking { Button("现在作答") { chat.conclude() } }
+                Button(chat.testing ? "中止测试" : "暂停") { chat.stop() }
+            }
+            if !chat.output.isEmpty { Text(chat.output) }
+            if !chat.busy {
+                if let saved = chat.saved {
+                    Section("上次暂停 · " + saved.subject.label) {
+                        Text(saved.question)
+                        if chat.output.isEmpty && !saved.answer.isEmpty { Text(saved.answer) }
+                        if let matching = models.first(where: { $0.sha256 == saved.sha }) {
+                            Button(saved.sampling > 0 ? "继续 +60 秒" : "继续作答") {
+                                modelID = matching.id
+                                subject = saved.subject
+                                chat.ask(saved.question,subject:saved.subject,model:matching,deep:saved.sampling > 0,
+                                         knowledge:false,context:saved.context,kv:saved.kv,threads:saved.threads,resume:saved)
+                            }
+                            if saved.sampling > 0 {
+                                Button("直接作答") {
+                                    chat.ask(saved.question,subject:saved.subject,model:matching,deep:true,
+                                             knowledge:false,context:saved.context,kv:saved.kv,threads:saved.threads,resume:saved,end:true)
+                                }
+                            }
+                        } else { Text("请重新导入原模型") }
+                        Button("放弃进度",role:.destructive) { chat.forget() }
+                    }
+                } else if let model {
+                    editor(model)
+                    settings(model)
+                }
+                if models.isEmpty {
+                    Text(resourceError.isEmpty ? "请从“导入资源”安装清单中的 GGUF。保持原文件名。" : resourceError)
+                    Button("重新检测") { refresh() }
+                }
+            }
+        }
+        .navigationTitle("离线问答")
+        .onAppear { refresh() }
+        .onDisappear { chat.unload() }
+        .onChange(of:phase) { _, new in if new != .active { chat.stop() } }
+        .confirmationDialog("新建一轮 40 题测试，现有日志请先导出。",isPresented:$confirmTest) {
+            Button("开始测试") {
+                if let model {
+                    chat.benchmark(model:model,context:context,kv:Int32(kv),threads:Int32(threads))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func editor(_ model: LocalModel) -> some View {
+        Section {
+            Picker("模式",selection:$subject) {
+                ForEach(Subject.allCases,id:\.self) { s in Text(s.label).tag(s) }
+            }
+            .onChange(of:subject) { _,_ in chat.clearDisplay(); question = "" }
+            TextField("输入问题",text:$question)
+            NavigationLink("符号键盘") { SymbolPad(text:$question) }
+            if model.sampling != 0 {
+                Toggle("深思",isOn:$deep)
+                    .onChange(of:deep) { _,value in capacity = value && model.family == "qwen35" ? 2048 : 1024 }
+            }
+            Button(deep ? "深思 60 秒" : "快速回答") { submit() }
+                .disabled(question.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            Button("清空对话") { chat.forget(); question = "" }
+        }
+    }
+
+    @ViewBuilder private func settings(_ model:LocalModel) -> some View {
+        Section("推理设置") {
+            Picker("模型",selection:$modelID) {
+                ForEach(models) { item in Text(item.name).tag(item.id) }
+            }
+            .onChange(of:modelID) { _,_ in
+                deep = false
+                capacity = 1024
+                kv = 0
+                chat.clearDisplay()
+            }
+            if subject != .general { Toggle("知识补充",isOn:$knowledge) }
+            Picker("上下文",selection:$capacity) {
+                Text("512").tag(512)
+                Text("1024").tag(1024)
+                if model.family != "qwen3" { Text("2048").tag(2048) }
+            }
+            Picker("线程",selection:$threads) {
+                Text("1").tag(1)
+                Text("2").tag(2)
+            }
+            Picker("KV",selection:$kv) {
+                Text("F16").tag(0)
+                Text("F16 + FA").tag(1)
+                Text("Q8 + FA").tag(2)
+            }
+            Button("基准测试 · 40 题") { confirmTest = true }
+        }
+    }
+}
+#endif
