@@ -33,7 +33,7 @@ class KnowledgeTests(unittest.TestCase):
             try:
                 self.assertFalse(CORE.call("awai_open_knowledge",str(p))["ok"])
                 for s, q, snippet in [("math","椭圆","离心率"),("physics","洛伦兹力","半径"),
-                                      ("chemistry","盖斯定律","焓变"),("biology","转录","核糖体")]:
+                                      ("chemistry","盖斯定律","焓变"),("biology","转录翻译","核糖体")]:
                     hit=CORE.call("awai_search",s,q)
                     self.assertEqual(hit["source"],"external")
                     self.assertIn(snippet,hit["answer"])

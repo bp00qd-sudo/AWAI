@@ -1,6 +1,6 @@
 # AWAI v7.2 实施记录与 Apple Watch 真机验收
 
-**当前进度**　提交 [70cf00d](https://github.com/bp00qd-sudo/AWAI/commit/70cf00d0abbf0445c339117a18f41aad40596882) 已在 GitHub Actions 上生成四个未签名 IPA。Windows 已对下载的原包逐一校验。主机 CPU 已使用真实 MNN-Pocket 权重生成回答。**Apple Watch Series 10 的签名安装、离线推理、持续运行和解题效果仍待实测。** 当前没有正式学科训练结果或独立盲测成绩。
+**当前进度**　提交 [b8f6fd3](https://github.com/bp00qd-sudo/AWAI/commit/b8f6fd39a0900ae2b1fab7b165c0f244d88a16cf) 已在 GitHub Actions 上生成四个未签名 IPA，Windows 已对下载的原包逐一校验（160 张分章节知识卡、arm64 Mach-O、libc++ 链接、SQLite 符号隔离及 A/B ATS 对照均通过）。主机 CPU 已通过真实 MNN-Pocket 与 Qwen3-0.6B 权重冒烟测试（覆盖严格 JSON GBNF 四科工具调用、思考/提前结束与重复循环防护、贪心快照恢复与合成 LoRA 装卸）。**Apple Watch Series 10 的签名安装、离线推理、持续运行和解题效果仍待实测。** 当前没有正式学科训练结果或独立盲测成绩。
 
 目标设备为 Apple Watch Series 10，按 2 GB 内存、64 GB 存储、watchOS 27.2.1 规划，以 P1 记录为准。个人侧载，无需 App Store。Windows 和 iPhone 用于安装、更新、导入资源和取回日志。模型权重、检索库、计算工具和作答逻辑均在表内，设计目标是准备完毕后断网、断开手机仍能答题。
 
@@ -12,20 +12,20 @@ v7.2 是本技术文档与验收方案的版本。该批 IPA 的营销版本为 
 
 | 文件 | 本批字节数 | 用途 |
 | --- | ---: | --- |
-| `AWAI-engine-A.ipa` | 3,452,054 | **首次使用推荐**。离线问答、学科工具、资源导入与真机测试，默认网络策略 |
-| `AWAI-engine-B.ipa` | 3,452,118 | 同一推理功能，表端增加局域网 ATS 声明 |
-| `AWAI-probe-A.ipa` | 1,450,145 | 安装、传输和学科工具诊断，默认网络策略，无模型问答 |
-| `AWAI-probe-B.ipa` | 1,450,208 | 同一诊断功能，表端增加局域网 ATS 声明 |
+| `AWAI-engine-A.ipa` | 3,591,609 | **首次使用推荐**。离线问答、学科工具、资源导入与真机测试，默认网络策略 |
+| `AWAI-engine-B.ipa` | 3,591,670 | 同一推理功能，表端增加局域网 ATS 声明 |
+| `AWAI-probe-A.ipa` | 1,575,924 | 安装、传输和学科工具诊断，默认网络策略，无模型问答 |
+| `AWAI-probe-B.ipa` | 1,575,975 | 同一诊断功能，表端增加局域网 ATS 声明 |
 
 A/B 只区分 Watch 端的 App Transport Security 配置。B 仅设置 `NSAllowsLocalNetworking=true`，其对目标 watchOS 的实际影响由 P7 对照。两种配置均不放开任意网络请求，均可走 iPhone 传输。四包共用应用标识，一次装一个。换包前保留原件并导出日志。
 
 ### 无 Mac 的构建和部署
 
 1. 已取得上述原包时可以跳过构建。自行构建时在 [Build AWAI IPA](.github/workflows/apple.yml) 手动选择 `engine` 或 `probe`，一次生成该变体的 A、B 两包。工作流在 `xcode-27` 镜像选择 Xcode 27.2、XcodeGen 2.49.1、iOS 和 watchOS 27.2 SDK。最低部署目标为 **iOS 26.0、watchOS 27.0**。云端无需上传个人账户、证书或配对信息。先核对 GitHub 当前可用额度和账单，公开仓库标准运行器或私有仓库剩余额度可降低成本。
-2. 保留解压后的 `.ipa`、同名 `.json`、`.sha256`。Windows 在项目根目录运行以下命令，使用带 FTS5 和 SQLite 反序列化功能的 Python 3.11+。示例目录对应本批下载位置，可替换为实际目录。第二条命令下载约 192 MB 的 MNN 文本模型，按固定版本、长度和完整 SHA-256 校验。**IPA 里没有模型权重**。
+2. 保留解压后的 `.ipa`、同名 `.json`、`.sha256`。Windows 在项目根目录运行以下命令，使用带 FTS5 和 SQLite 反序列化功能的 Python 3.11+。示例目录对应本批下载位置（同步存于 `artifacts/`），可替换为实际目录。第二条命令下载约 192 MB 的 MNN 文本模型，按固定版本、长度和完整 SHA-256 校验。**IPA 里没有模型权重**。
 
 ```powershell
-python tools/verify_ipa.py build/v70cf00d --revision 70cf00d0abbf0445c339117a18f41aad40596882
+python tools/verify_ipa.py artifacts --revision b8f6fd39a0900ae2b1fab7b165c0f244d88a16cf
 python models/fetch.py mnn
 ```
 
