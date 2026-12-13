@@ -166,7 +166,7 @@ string probe() {
     return os.str();
 }
 
-string search(const string &mode, const string &chapter, const string &s) {
+string searchKnowledge(const string &mode, const string &chapter, const string &s) {
     const string match = tokenize(s,true);
     if (match.empty()) return response({"no_search_terms",{}});
     AwaiCard external[3];
@@ -222,7 +222,7 @@ char *run(const char *mode, const char *input, bool lookup) {
         }
         string m = modeFor(raw.c_str());
         if (m.empty()) return copy(response({"invalid_input",{}}));
-        return copy(lookup ? search(m,chapter,input) : response(solve(m,input)));
+        return copy(lookup ? searchKnowledge(m,chapter,input) : response(solve(m,input)));
     } catch (...) { return nullptr; }
 }
 }
