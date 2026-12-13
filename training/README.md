@@ -89,3 +89,26 @@ python training/compare.py training/data/scores.jsonl
 ```
 
 只有四科等权平均提升至少 5 个百分点才考虑扩大训练，工具和通用单列，检查是否退化。损失下降不能替代真实配对评分。未过门槛即停止追加投入。冻结候选后仅盲评一次。
+
+## 词表裁剪、多科 LoRA 微调与 Colab Notebook
+
+默认推荐配置为 `Qwen3.5-0.8B`（`--model qwen35`）与 `49,152` 词表（`--target-vocab 49152`），完整协作流程见 [colab_pruned_lora.ipynb](colab_pruned_lora.ipynb)：
+
+```bash
+# 1. 预览与执行词表裁剪（默认仅打印计划，加 --execute 写入）
+python training/prune_vocab.py --model qwen35 --target-vocab 49152 --llama build/llama-tools --out work/pruned_hf --execute
+
+# 2. 多平台 API 断点续传蒸馏与限速
+python training/data_pipeline.py distill --train train.jsonl --dev dev.jsonl --blind blind.jsonl \
+  --out work/distilled.jsonl --limit 1000 --budget-cny 10 --reserve-cny 0.01 --resume --rpm 30 --execute
+
+# 3. 基于裁剪后目录 + 160 张知识卡的 imatrix 量化（默认预览）
+python training/export_gguf.py --pruned-hf work/pruned_hf --llama build/llama-tools --calibration work/bundle --quant Q4_K_M --out work/gguf_q4 --execute
+
+# 4. 四科 LoRA 训练（Qwen3.5 仅微调非融合层，加 --train 执行）
+python training/train_subject_lora.py --model qwen35 --base-dir work/pruned_hf --bundle work/bundle --subject all --steps 50 --include-tool --out work/lora_runs --train
+
+# 5. 导出 GGUF 动态 LoRA 与 adapters.json（校验与基座张量尺寸匹配）
+python training/export_lora.py --base-hf work/pruned_hf --base-gguf work/gguf_q4/AWAI-qwen35-pruned-Q4_K_M.gguf \
+  --run-root work/lora_runs --llama build/llama-tools --out work/lora_gguf --execute
+```

@@ -9,12 +9,17 @@ import re
 import subprocess
 import sys
 
-from data_pipeline import SEED, check_splits, dumps, load, system
+try:
+    from data_pipeline import SEED, check_splits, dumps, load, system
+except ImportError:
+    from training.data_pipeline import SEED, check_splits, dumps, load, system
 
 BASE = "Qwen/Qwen2.5-0.5B-Instruct"
 MODELS = {
     "qwen25": "Qwen/Qwen2.5-0.5B-Instruct",
+    "qwen25-1.5b": "Qwen/Qwen2.5-1.5B-Instruct",
     "qwen3": "Qwen/Qwen3-0.6B",
+    "qwen3-1.7b": "Qwen/Qwen3-1.7B",
     "qwen35": "Qwen/Qwen3.5-0.8B",
     "mnn": "taobao-mnn/MNN-Pocket-0.3B",
 }
@@ -97,33 +102,57 @@ def encoded(row, tokenizer, limit):
     return prefix + answer, [-100] * len(prefix) + answer
 
 
-def run(root, target, revision, limit, model_key="qwen25"):
+def load_text_model(source, **kwargs):
+    """Load CausalLM or extract text backbone if checkpoint uses Qwen3_5ForConditionalGeneration."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    cfg = AutoConfig.from_pretrained(source, trust_remote_code=False,
+                                     **({k: kwargs[k] for k in ("revision", "local_files_only") if k in kwargs}))
+    arches = getattr(cfg, "architectures", None) or []
+    try:
+        return AutoModelForCausalLM.from_pretrained(source, trust_remote_code=False, **kwargs)
+    except (ValueError, KeyError, OSError):
+        if "Qwen3_5ForConditionalGeneration" in arches or getattr(cfg, "model_type", "") == "qwen3_5":
+            from transformers import Qwen3_5ForConditionalGeneration
+
+            model = Qwen3_5ForConditionalGeneration.from_pretrained(
+                source, trust_remote_code=False, **kwargs
+            )
+            return getattr(model, "language_model", model)
+        raise
+
+
+def run(root, target, revision, limit, model_key="qwen25", base_dir=None):
     repo = MODELS[model_key]
     parts, manifest = checked_bundle(root)
-    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not 128 <= limit <= 2048:
-        raise ValueError("需要完整的基座提交 SHA 和 128 至 2048 的序列上限")
-    env = inspect_env(verify_repo=repo, revision=revision)
+    if not base_dir and not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
+        raise ValueError("需要完整的基座提交 SHA 或本地 --base-dir")
+    if not 128 <= limit <= 2048:
+        raise ValueError("序列上限必须在 128 至 2048 之间")
+    source = str(Path(base_dir).resolve()) if base_dir else repo
+    env = inspect_env(verify_repo=source, revision=revision if not base_dir else None)
     target.mkdir(parents=True, exist_ok=False)
     # Record package versions, avoiding private direct-install URLs in the freeze.
     frozen = subprocess.check_output([sys.executable, "-m", "pip", "list", "--format=freeze"],
                                      text=True)
     (target / "environment.txt").write_text(frozen, encoding="utf8")
-    config = dict(base=repo, family=model_key, revision=revision, seed=SEED, steps=STEPS,
+    config = dict(base=repo, base_dir=str(base_dir) if base_dir else None, family=model_key,
+                  revision=revision or "local", seed=SEED, steps=STEPS,
                   rank=8, alpha=16, lr=1e-4, length=limit, data=manifest, runtime=env)
     (target / "run.json").write_text(dumps(config), encoding="utf8")
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
+    from transformers import AutoTokenizer, set_seed
     from peft import LoraConfig, PeftModel, get_peft_model
     set_seed(SEED)
-    tokenizer = AutoTokenizer.from_pretrained(repo, revision=revision, trust_remote_code=False)
+    load_kw = dict(local_files_only=True) if base_dir else dict(revision=revision)
+    tokenizer = AutoTokenizer.from_pretrained(source, trust_remote_code=False, **load_kw)
     batches = {name: [encoded(row, tokenizer, limit) for row in rows] for name, rows in parts.items()}
     rng = random.Random(SEED)
     rng.shuffle(batches["train"])
     rng.shuffle(batches["dev"])
     validation = batches["dev"][:32]
     dtype = torch.bfloat16 if env["bf16"] else torch.float16
-    base = AutoModelForCausalLM.from_pretrained(repo, revision=revision, trust_remote_code=False,
-                                               use_safetensors=True, dtype=dtype).to("cuda")
+    base = load_text_model(source, use_safetensors=True, dtype=dtype, **load_kw).to("cuda")
     base.config.use_cache = False
     model = get_peft_model(base, LoraConfig(r=8, lora_alpha=16, lora_dropout=.05, bias="none",
                            target_modules=["q_proj", "v_proj"], task_type="CAUSAL_LM"))
@@ -166,8 +195,7 @@ def run(root, target, revision, limit, model_key="qwen25"):
     model.save_pretrained(adapter_dir, safe_serialization=True)
     # Smoke-test reloading the saved LoRA adapter (v7.2 section 6.1 step 4).
     del model
-    reloaded_base = AutoModelForCausalLM.from_pretrained(repo, revision=revision, trust_remote_code=False,
-                                                         use_safetensors=True, dtype=dtype).to("cuda")
+    reloaded_base = load_text_model(source, use_safetensors=True, dtype=dtype, **load_kw).to("cuda")
     reloaded = PeftModel.from_pretrained(reloaded_base, str(adapter_dir), local_files_only=True)
     reload_loss = evaluate(reloaded)
     if abs(reload_loss - after) > 1e-2:
@@ -186,6 +214,7 @@ def main():
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--train", action="store_true")
     p.add_argument("--model", choices=list(MODELS), default="qwen25")
+    p.add_argument("--base-dir", type=Path, help="optional local pruned HF directory")
     p.add_argument("--verify-model", action="store_true",
                    help="with --check, verify config, tokenizer and chat template for --model")
     p.add_argument("--bundle", type=Path)
@@ -194,11 +223,12 @@ def main():
     p.add_argument("--length", type=int, default=2048)
     a = p.parse_args()
     if a.check:
-        inspect_env(verify_repo=MODELS[a.model] if a.verify_model else None, revision=a.revision)
-    elif a.bundle and a.out and a.revision:
-        run(a.bundle, a.out, a.revision, a.length, model_key=a.model)
+        target_repo = str(a.base_dir) if a.base_dir else (MODELS[a.model] if a.verify_model else None)
+        inspect_env(verify_repo=target_repo, revision=a.revision)
+    elif a.bundle and a.out and (a.revision or a.base_dir):
+        run(a.bundle, a.out, a.revision, a.length, model_key=a.model, base_dir=a.base_dir)
     else:
-        p.error("--train 需指定 --bundle、--out 和 --revision")
+        p.error("--train 需指定 --bundle、--out 以及 --revision 或 --base-dir")
 
 
 if __name__ == "__main__":

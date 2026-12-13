@@ -70,3 +70,8 @@ python models/adapters.py --adapter qwen25 math build/models/math-v1.gguf 1.0
 3. 在「离线问答」选定科目和模型，打开「学科 LoRA」。手表从 `Application Support/Resources/adapters.json` 匹配 `base_sha256` 和 `subject`，从 `Application Support/Models/` 取出 `filename`，流式核对 `sha256` 后按 `scale` 加载。清单是 UTF-8 JSON 数组，最多 64 KiB。文件或配置不匹配时，新题使用基础模型并提示。
 4. 切换学科时会解绑并清理缓存。通用模式、受约束工具提取和 40 题性能测试固定使用基础模型。续答会复验原适配器身份与缩放系数。原文件缺失或已变更时，可恢复原文件继续，或选「用基础模型重答」从原问题重新开始。
 5. `Engine/test_pipeline.py` 为 MNN 临时生成一对秩为 1 的合成张量，测试加载、生成、解绑及恢复基础模型。该检查仅验证运行路径。分别在开发集和真表上评估学科效果、内存与切换耗时。
+
+## 裁剪底座与四科动态 LoRA
+
+使用 `training/prune_vocab.py` 与 `training/export_gguf.py` 生成的 `AWAI-qwen35-pruned-*.gguf` 保留完整 256 字节回退与 BPE merge 闭包，并剔除视觉权重。
+使用 `training/export_lora.py` 导出的分科 `*-lora-f16.gguf` 与 `adapters.json` 可通过 `benchmarks/evaluate.py --lora <path>` 或 Watch 端 `Engine` 动态切换与校验。

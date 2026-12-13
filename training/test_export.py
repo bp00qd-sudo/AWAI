@@ -100,6 +100,87 @@ class ExportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ex.verify_gguf(path, "qwen35", "BF16")
 
+    def test_pruned_hf_preview_and_validation(self):
+        a = ex.parse([*self.args, "--pruned-hf", "missing-pruned"])
+        workflow = ex.plan(a)
+        self.assertEqual(workflow["family"], "qwen35")
+        self.assertEqual(workflow["arch"], "qwen35")
+        self.assertEqual(workflow["mode"], "pruned_hf_bf16")
+        self.assertTrue(workflow["include_cards"])
+        self.assertIn("convert", workflow["commands"])
+        self.assertFalse(self.out.exists())
+
+        a2 = ex.parse([*self.args, "--pruned-hf", "missing-pruned", "--family", "qwen3", "--no-include-cards"])
+        w2 = ex.plan(a2)
+        self.assertEqual(w2["family"], "qwen3")
+        self.assertEqual(w2["arch"], "qwen3")
+        self.assertFalse(w2["include_cards"])
+
+        pdir = self.root / "pruned"
+        pdir.mkdir()
+        tok = {
+            "model": {"vocab": {"a": 0, "b": 1}, "merges": []},
+            "added_tokens": [{"id": 2, "content": "<eos>"}],
+            "pre_tokenizer": {"type": "ByteLevel"},
+        }
+        cfg = {"vocab_size": 3, "text_config": {"vocab_size": 3}}
+        (pdir / "tokenizer.json").write_text(json.dumps(tok), encoding="utf8")
+        (pdir / "config.json").write_text(json.dumps(cfg), encoding="utf8")
+        manifest = {
+            "family": "qwen35",
+            "pruned_vocab_size": 3,
+            "tokenizer_pre": "qwen2",
+            "pre_tokenizer_sha256": ex.canonical_sha(tok["pre_tokenizer"]),
+            "tokenizer_sha256": ex.sha(pdir / "tokenizer.json"),
+            "config_sha256": ex.sha(pdir / "config.json"),
+        }
+        (pdir / "prune_manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+        self.assertEqual(ex.validate_pruned_hf(pdir)["pruned_vocab_size"], 3)
+
+        # Tamper with pre_tokenizer while keeping manifest.pre_tokenizer_sha256 stale
+        tok["pre_tokenizer"] = {"type": "Whitespace"}
+        (pdir / "tokenizer.json").write_text(json.dumps(tok), encoding="utf8")
+        manifest["tokenizer_sha256"] = ex.sha(pdir / "tokenizer.json")
+        (pdir / "prune_manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+        with self.assertRaises(ValueError):
+            ex.validate_pruned_hf(pdir)
+
+    def test_include_cards_calibration_and_gguf_vocab_check(self):
+        bundle = {"train": [{"question": "train_q", "answer": "train_a"}], "dev": [{"question": "dev_secret"}]}
+        (self.root / "knowledge").mkdir()
+        (self.root / "knowledge" / "cards.tsv").write_text(
+            "subject\tchapter\tkeywords\tbody\n数学\t集合\t集合,子集\tCARD_BODY_MARKER\n",
+            encoding="utf8",
+        )
+        target = self.root / "cal.txt"
+        with patch.object(ex, "checked_bundle", return_value=(bundle, {"sha256": {"train": "abc"}})):
+            res = ex.calibration(self.root, target, include_cards=True, root=self.root)
+        txt = target.read_text(encoding="utf8")
+        self.assertTrue(res["include_cards"])
+        self.assertIn("train_q", txt)
+        self.assertIn("CARD_BODY_MARKER", txt)
+        self.assertNotIn("dev_secret", txt)
+
+        path = self.root / "pruned.gguf"
+        path.write_bytes(b"GGUF\x03\0\0\0" + bytes(24))
+        tensor = SimpleNamespace(name="token_embd.weight", shape=(8, 49152), n_bytes=8, data_offset=24)
+        fields = {
+            "general.architecture": SimpleNamespace(contents=lambda: "qwen35"),
+            "general.file_type": SimpleNamespace(contents=lambda: 32),
+            "tokenizer.ggml.tokens": SimpleNamespace(contents=lambda: ["x"] * 49152),
+            "tokenizer.ggml.pre": SimpleNamespace(contents=lambda: "qwen2"),
+        }
+        fake = SimpleNamespace(
+            GGUFReader=lambda p: SimpleNamespace(tensors=[tensor], fields=fields),
+            LlamaFileType={"MOSTLY_BF16": 32},
+        )
+        with patch.dict(sys.modules, {"gguf": fake}):
+            ex.verify_gguf(path, "qwen35", "BF16", expected_vocab=49152, expected_pre="qwen2")
+            with self.assertRaises(ValueError):
+                ex.verify_gguf(path, "qwen35", "BF16", expected_vocab=49000, expected_pre="qwen2")
+            with self.assertRaises(ValueError):
+                ex.verify_gguf(path, "qwen35", "BF16", expected_vocab=49152, expected_pre="gpt2")
+
 
 if __name__ == "__main__":
     unittest.main()

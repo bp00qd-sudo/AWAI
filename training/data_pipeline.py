@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 import unicodedata
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
@@ -137,19 +138,41 @@ def ask(row, model, base, key):
                 completion_tokens=usage.get("completion_tokens"))
 
 
-def distill(rows, path, limit, reserve, budget, execute=False):
-    if limit < 1 or not (0 <= reserve <= budget and math.isfinite(budget)) or min(len(rows), limit) * reserve > budget:
+def distill(rows, path, limit, reserve, budget, execute=False, resume=False, rpm=0):
+    if limit < 1 or not (0 <= reserve <= budget and math.isfinite(budget)) or rpm < 0:
+        raise ValueError("调用预算或频率限制参数无效")
+    target = Path(path)
+    done_ids = set()
+    if resume and target.exists():
+        for line in target.read_text(encoding="utf8").splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if "id" in item:
+                done_ids.add(item["id"])
+    candidates = rows[:limit]
+    batch = [row for row in candidates if row["id"] not in done_ids]
+    if min(len(batch), limit) * reserve > budget:
         raise ValueError("调用预算超限，请降低条数或重新核对价格")
-    batch = rows[:limit]
-    print(f"拟请求 {len(batch)} 次，按手填单次预留估计共 {len(batch) * reserve:.2f} 元")
+    print(f"拟请求 {len(batch)} 次（已完成 {len(done_ids)} 条），按手填单次预留估计共 {len(batch) * reserve:.2f} 元")
     if not execute:
         print("预览模式，未发送数据")
+        return
+    if not batch:
+        print("所有目标条目已完成，无需继续请求")
         return
     key, model, base = (os.environ[k] for k in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL"))
     if not all(x.strip() for x in (key, model, base)):
         raise ValueError("缺少服务配置")
-    # New output only. Preserve completed rows if a later request fails. Never auto-retry.
-    write_rows(path, (ask(row, model, base, key) for row in batch))
+    # Preserve completed rows incrementally; when resume=False require a new file.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if resume else "x"
+    delay = (60.0 / rpm) if rpm > 0 else 0.0
+    with target.open(mode, encoding="utf8", newline="\n") as stream:
+        for idx, row in enumerate(batch):
+            if idx > 0 and delay > 0:
+                time.sleep(delay)
+            print(dumps(ask(row, model, base, key)), file=stream, flush=True)
 
 
 def verify_with_core(rows, core_path):
@@ -207,6 +230,8 @@ def main():
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--budget-cny", type=float)
     p.add_argument("--reserve-cny", type=float)
+    p.add_argument("--resume", action="store_true", help="skip IDs already written in --out and append")
+    p.add_argument("--rpm", type=float, default=0, help="optional requests-per-minute throttle")
     p.add_argument("--core", type=Path, help="optional SharedCore DLL/SO for programmatic calculation check")
     p.add_argument("--execute", action="store_true", help="send training questions to the configured provider")
     a = p.parse_args()
@@ -224,7 +249,7 @@ def main():
     if a.action == "distill":
         if a.budget_cny is None or a.reserve_cny is None:
             p.error("显式指定 --budget-cny 和 --reserve-cny")
-        distill(rows, a.out, a.limit, a.reserve_cny, a.budget_cny, a.execute)
+        distill(rows, a.out, a.limit, a.reserve_cny, a.budget_cny, a.execute, resume=a.resume, rpm=a.rpm)
     if a.action == "sample":
         write_rows(a.out, audit(rows))
     if a.action == "prepare":

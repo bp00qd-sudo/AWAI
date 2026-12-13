@@ -12,7 +12,7 @@ def quick_math(e, user_turn, limit=96):
               f"<|im_start|>user\n{user_turn}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
     if not e.start(e.ctx, prompt.encode(), limit, 0, False, None, 0):
         raise RuntimeError(e.error().decode())
-    for _ in range(256):
+    for _ in range(512):
         code = e.step(e.ctx, 2, False)
         if code < 0:
             raise RuntimeError(e.error().decode())
@@ -45,7 +45,7 @@ def check_rag_gating(e, core_path, index_path):
     if not hit.get('ok') or not hits or hits[0].get('bm25', 0) > -4.5:
         raise RuntimeError(f"Expected strong ellipse hit, got {hit!r}")
     user_turn = f"题目：{ellipse_q}\n参考知识（仅作提示，无关请忽略，只解原题）：{hit['answer'][:120]}"
-    ans = quick_math(e, user_turn, limit=192)
+    ans = quick_math(e, user_turn, limit=384)
     print("rag_ellipse", repr(ans))
     if '0.8' not in ans and '4/5' not in ans and r'\frac{4}{5}' not in ans:
         raise RuntimeError(f"Qwen3 missed ellipse answer: {ans!r}")

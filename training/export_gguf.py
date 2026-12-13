@@ -9,13 +9,26 @@ import re
 import subprocess
 import sys
 
-from smoke import BASE, SEED, checked_bundle
+try:
+    from smoke import BASE, SEED, checked_bundle
+    from prune_vocab import canonical_sha
+except ImportError:
+    from training.smoke import BASE, SEED, checked_bundle
+    from training.prune_vocab import canonical_sha
 
 PIN = "bbad387cf9a58ed19722e3a14ea7bdf35331f067"
 Q35_REV = "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0"
 Q35_SHA = "cedf89af31c9041b601fa58303285bc46d99c51baee1b13f5e919626ca526ee5"
 Q35_BYTES = 1_516_744_736
 QUANTS = ("Q4_K_M", "Q3_K_M", "Q3_K_S", "IQ3_M", "IQ3_XS", "Q2_K")
+ARCH_MAP = {
+    "mnn": "qwen3",
+    "qwen25": "qwen2",
+    "qwen25-1.5b": "qwen2",
+    "qwen3": "qwen3",
+    "qwen3-1.7b": "qwen3",
+    "qwen35": "qwen35",
+}
 
 
 def sha(path):
@@ -51,6 +64,44 @@ def validate_q35(path):
     return {"base": "unsloth/Qwen3.5-0.8B-GGUF", "revision": Q35_REV}
 
 
+def validate_pruned_hf(pruned_dir):
+    d = Path(pruned_dir).resolve()
+    manifest_path = d / "prune_manifest.json"
+    tok_path = d / "tokenizer.json"
+    cfg_path = d / "config.json"
+    if not manifest_path.exists() or not tok_path.exists() or not cfg_path.exists():
+        raise ValueError(f"裁剪目录缺少必需文件: {d}")
+    manifest = read(manifest_path)
+    if manifest.get("tokenizer_sha256") != sha(tok_path):
+        raise ValueError("tokenizer.json 摘要与 prune_manifest.json 不符")
+    if manifest.get("config_sha256") != sha(cfg_path):
+        raise ValueError("config.json 摘要与 prune_manifest.json 不符")
+    tok_json = read(tok_path)
+    if canonical_sha(tok_json.get("pre_tokenizer")) != manifest.get("pre_tokenizer_sha256"):
+        raise ValueError("pre_tokenizer 已被篡改，拒绝转换 GGUF")
+    cfg = read(cfg_path)
+    vocab_ids = set(int(v) for v in tok_json["model"]["vocab"].values())
+    vocab_ids.update(int(e["id"]) for e in tok_json.get("added_tokens", ()))
+    expected_vocab = int(manifest["pruned_vocab_size"])
+    cfg_vocab = int(cfg.get("text_config", {}).get("vocab_size", cfg.get("vocab_size", -1)))
+    if len(vocab_ids) != expected_vocab or cfg_vocab != expected_vocab:
+        raise ValueError(f"裁剪词表大小不一致: vocab={len(vocab_ids)}, cfg={cfg_vocab}, manifest={expected_vocab}")
+    return manifest
+
+
+def convert_pruned_to_bf16_gguf(pruned_dir, llama_dir, out_gguf, manifest):
+    sys.path.insert(0, str(Path(llama_dir).resolve()))
+    import convert_hf_to_gguf as chg
+
+    orig = chg.ModelBase.get_vocab_base_pre
+    pre_name = manifest["tokenizer_pre"]
+    chg.ModelBase.get_vocab_base_pre = lambda self, tokenizer: pre_name
+    try:
+        chg.main(["--outfile", str(out_gguf), "--outtype", "bf16", str(Path(pruned_dir).resolve())])
+    finally:
+        chg.ModelBase.get_vocab_base_pre = orig
+
+
 def merge(run, revision, dest):
     import torch
     from peft import PeftModel
@@ -67,17 +118,29 @@ def merge(run, revision, dest):
     tokenizer.save_pretrained(dest)
 
 
-def calibration(bundle, dest):
+def calibration(bundle, dest, include_cards=False, root=Path(".")):
     splits, manifest = checked_bundle(bundle)
-    rows = splits["train"]
+    rows = list(splits["train"])
     random.Random(SEED).shuffle(rows)
     # Never use validation or blind answers to calculate importance weights.
-    text = "\n\n".join(f"{r['question']}\n{r['answer']}" for r in rows[:512])
+    parts = [f"{r['question']}\n{r['answer']}" for r in rows[:512]]
+    if include_cards:
+        cards = Path(root) / "knowledge" / "cards.tsv"
+        if cards.exists():
+            for line in cards.read_text(encoding="utf8").splitlines()[1:]:
+                cols = line.split("\t")
+                if len(cols) >= 4:
+                    parts.append(f"{cols[0]} {cols[1]}\n{cols[3]}")
+    text = "\n\n".join(parts)
     dest.write_text(text + "\n", encoding="utf8")
-    return {"train_sha256": manifest["sha256"]["train"], "calibration_sha256": sha(dest)}
+    return {
+        "train_sha256": manifest["sha256"]["train"],
+        "calibration_sha256": sha(dest),
+        "include_cards": bool(include_cards),
+    }
 
 
-def verify_gguf(path, arch, quant):
+def verify_gguf(path, arch, quant, expected_vocab=None, expected_pre=None):
     from gguf import GGUFReader, LlamaFileType
 
     with path.open("rb") as f:
@@ -96,6 +159,14 @@ def verify_gguf(path, arch, quant):
           or gguf.fields["general.file_type"].contents() != LlamaFileType["MOSTLY_" + quant]
           or "token_embd.weight" not in layout):
         raise ValueError("模型架构、量化类型或词嵌入不匹配")
+    if expected_vocab is not None:
+        toks = gguf.fields["tokenizer.ggml.tokens"].contents()
+        if len(toks) != int(expected_vocab):
+            raise ValueError(f"GGUF 词表长度 {len(toks)} != 预期 {expected_vocab}")
+    if expected_pre is not None:
+        pre = gguf.fields["tokenizer.ggml.pre"].contents()
+        if pre != expected_pre:
+            raise ValueError(f"GGUF tokenizer.ggml.pre {pre!r} != 预期 {expected_pre!r}")
     return layout
 
 
@@ -104,10 +175,14 @@ def parse(argv=None):
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--run", type=Path, help="completed Qwen2.5 smoke.py run directory")
     mode.add_argument("--bf16", type=Path, help="pinned Qwen3.5 BF16 GGUF, no LoRA")
+    mode.add_argument("--pruned-hf", type=Path, help="pruned HF directory from prune_vocab.py")
+    p.add_argument("--family", choices=list(ARCH_MAP), help="optional model family override for preview")
     p.add_argument("--llama", type=Path, default=Path("build/llama-tools"))
     p.add_argument("--out", type=Path, required=True, help="new output directory")
     p.add_argument("--quant", choices=QUANTS, default="Q4_K_M")
     p.add_argument("--calibration", type=Path, help="audited training bundle for imatrix")
+    p.add_argument("--include-cards", action=argparse.BooleanOptionalAction, default=None,
+                   help="include knowledge/cards.tsv in calibration (default True for --pruned-hf)")
     p.add_argument("--execute", action="store_true")
     args = p.parse_args(argv)
     if args.quant.startswith("IQ") and not args.calibration:
@@ -115,16 +190,40 @@ def parse(argv=None):
     return args
 
 
+def _resolve_family(a):
+    if a.run:
+        return "qwen25"
+    if a.bf16:
+        return "qwen35"
+    if a.family:
+        return a.family
+    mpath = Path(a.pruned_hf) / "prune_manifest.json"
+    if mpath.exists():
+        return read(mpath).get("family", "qwen35")
+    return "qwen35"
+
+
 def plan(a):
-    family = "qwen25" if a.run else "qwen35"
+    family = _resolve_family(a)
     src = a.llama.resolve()
     out = a.out.resolve()
     build = out.parent / ("tools-" + PIN[:12])
     suffix = ".exe" if os.name == "nt" else ""
     tools = build / "bin"
     targets = ["llama-quantize"] + (["llama-imatrix"] if a.calibration else [])
-    source = out / "merged-bf16.gguf" if a.run else a.bf16.resolve()
-    result = out / f"AWAI-{family}-{a.quant}.gguf"
+    if a.run:
+        source = out / "merged-bf16.gguf"
+        result = out / f"AWAI-{family}-{a.quant}.gguf"
+        mode = "merge_bf16"
+    elif a.pruned_hf:
+        source = out / "pruned-bf16.gguf"
+        result = out / f"AWAI-{family}-pruned-{a.quant}.gguf"
+        mode = "pruned_hf_bf16"
+    else:
+        source = a.bf16.resolve()
+        result = out / f"AWAI-{family}-{a.quant}.gguf"
+        mode = "preserve_layout"
+    include_cards = (a.include_cards if a.include_cards is not None else bool(a.pruned_hf))
     commands = {
         "configure": ["cmake", "-G", "Ninja", "-S", src, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                       "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_BUILD_APP=OFF", "-DLLAMA_BUILD_TESTS=OFF",
@@ -135,6 +234,9 @@ def plan(a):
     if a.run:
         commands["convert"] = [sys.executable, src / "convert_hf_to_gguf.py", out / "merged",
                                "--outfile", source, "--outtype", "bf16"]
+    elif a.pruned_hf:
+        commands["convert"] = [sys.executable, src / "convert_hf_to_gguf.py", a.pruned_hf.resolve(),
+                               "--outfile", source, "--outtype", "bf16"]
     matrix = out / "imatrix.gguf"
     if a.calibration:
         commands["imatrix"] = [tools / ("llama-imatrix" + suffix), "-m", source,
@@ -143,8 +245,9 @@ def plan(a):
     commands["quantize"] = [tools / ("llama-quantize" + suffix),
                             *(["--imatrix", matrix] if a.calibration else []),
                             source, out / "candidate.gguf", a.quant]
-    return dict(llama_commit=PIN, family=family, input=str(a.run or a.bf16), source=str(source),
-                mode="merge_bf16" if a.run else "preserve_layout", output=str(result),
+    return dict(llama_commit=PIN, family=family, arch=ARCH_MAP[family],
+                input=str(a.run or a.pruned_hf or a.bf16), source=str(source),
+                mode=mode, output=str(result), include_cards=include_cards,
                 calibration=str(a.calibration) if a.calibration else None,
                 commands={k: list(map(str, cmd)) for k, cmd in commands.items()})
 
@@ -155,7 +258,17 @@ def execute(a, workflow):
     if revision != PIN or subprocess.check_output(["git", "-C", src, "status", "--porcelain"]):
         raise ValueError("llama.cpp 需要使用锁定提交的干净工作树")
     source = Path(workflow["source"])
-    provenance = validate_run(a.run) if a.run else validate_q35(source)
+    expected_vocab = None
+    expected_pre = None
+    if a.run:
+        provenance = validate_run(a.run)
+    elif a.pruned_hf:
+        manifest = validate_pruned_hf(a.pruned_hf)
+        expected_vocab = manifest["pruned_vocab_size"]
+        expected_pre = manifest["tokenizer_pre"]
+        provenance = {"pruned_hf": str(a.pruned_hf.resolve()), "prune_manifest": manifest}
+    else:
+        provenance = validate_q35(source)
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     os.environ.pop("NO_LOCAL_GGUF", None)
     sys.path.insert(0, str(src / "gguf-py"))
@@ -164,15 +277,18 @@ def execute(a, workflow):
         raise ValueError("GGUF 读取库未使用锁定源码")
     out.mkdir(parents=True, exist_ok=False)
     if a.calibration:
-        provenance.update(calibration(a.calibration, out / "calibration.txt"))
+        provenance.update(calibration(a.calibration, out / "calibration.txt",
+                                      include_cards=workflow["include_cards"]))
     cmd = workflow["commands"]
     for key in ("configure", "build"):
         subprocess.run(cmd[key], check=True)
     if a.run:
         merge(a.run, provenance["revision"], out / "merged")
         subprocess.run(cmd["convert"], check=True)
-    arch = "qwen2" if a.run else "qwen35"
-    original = verify_gguf(source, arch, "BF16")
+    elif a.pruned_hf:
+        convert_pruned_to_bf16_gguf(a.pruned_hf, src, source, provenance["prune_manifest"])
+    arch = workflow["arch"]
+    original = verify_gguf(source, arch, "BF16", expected_vocab=expected_vocab, expected_pre=expected_pre)
     provenance["source_sha256"] = sha(source)
     if a.calibration:
         subprocess.run(cmd["imatrix"], check=True)
@@ -181,7 +297,7 @@ def execute(a, workflow):
         provenance["imatrix_sha256"] = sha(matrix)
     subprocess.run(cmd["quantize"], check=True)
     temp = out / "candidate.gguf"
-    if original != verify_gguf(temp, arch, a.quant):
+    if original != verify_gguf(temp, arch, a.quant, expected_vocab=expected_vocab, expected_pre=expected_pre):
         raise ValueError("张量名称或形状改变，拒绝发布")
     size = temp.stat().st_size
     if size >= source.stat().st_size:
