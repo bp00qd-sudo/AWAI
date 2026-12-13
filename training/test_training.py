@@ -149,6 +149,20 @@ class DataChecks(unittest.TestCase):
             self.assertEqual(len(err_lines), 1)
             self.assertEqual(json.loads(err_lines[0])["id"], "bad")
 
+            # Transient transport errors retry cleanly with --retries > 0
+            p3 = Path(folder) / "retry.jsonl"
+            attempts = {"r1": 0}
+            def flaky_ask(r, model, base, key, max_tokens=256):
+                attempts[r["id"]] += 1
+                if attempts[r["id"]] == 1:
+                    raise TimeoutError("transient read timeout")
+                return {**r, "answer": "recovered"}
+
+            with patch.dict(os.environ, env), patch("data_pipeline.ask", side_effect=flaky_ask), patch("data_pipeline.time.sleep"):
+                dp.distill([row(key="r1")], p3, 10, 0.0, 1.0, execute=True, retries=2)
+            self.assertEqual(dp.load(p3, answers=True)[0]["answer"], "recovered")
+            self.assertEqual(attempts["r1"], 2)
+
     def test_subject_lora_preview_filtering_and_qwen35_safety(self):
         rows = [
             row(subject="math", key="m1"),

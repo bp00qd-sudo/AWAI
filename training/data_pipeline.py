@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unicodedata
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
@@ -158,6 +159,12 @@ def ask(row, model, base, key, max_tokens=256):
     return out
 
 
+def _is_transient(exc):
+    if isinstance(exc, HTTPError):
+        return exc.code in (429, 500, 502, 503, 504)
+    return isinstance(exc, (URLError, TimeoutError, OSError))
+
+
 def distill(
     rows,
     path,
@@ -170,8 +177,16 @@ def distill(
     max_tokens=256,
     workers=1,
     skip_errors=False,
+    retries=0,
 ):
-    if limit < 1 or not (0 <= reserve <= budget and math.isfinite(budget)) or rpm < 0 or workers < 1 or max_tokens < 32:
+    if (
+        limit < 1
+        or not (0 <= reserve <= budget and math.isfinite(budget))
+        or rpm < 0
+        or workers < 1
+        or max_tokens < 32
+        or retries < 0
+    ):
         raise ValueError("调用预算、并发或生成长度参数无效")
     target = Path(path)
     done_ids = set()
@@ -203,7 +218,13 @@ def distill(
     err_path = target.with_name(target.name + ".errors.jsonl")
 
     def call_one(row):
-        return ask(row, model, base, key) if max_tokens == 256 else ask(row, model, base, key, max_tokens=max_tokens)
+        for attempt in range(retries + 1):
+            try:
+                return ask(row, model, base, key) if max_tokens == 256 else ask(row, model, base, key, max_tokens=max_tokens)
+            except Exception as exc:
+                if attempt >= retries or not _is_transient(exc):
+                    raise
+                time.sleep(min(16.0, float(2 ** attempt)))
 
     if workers == 1:
         with target.open(mode, encoding="utf8", newline="\n") as stream:
@@ -303,7 +324,10 @@ def package(rows, dev, reviews, output):
     metadata = {"seed": SEED, "audit_count": len(reviews), "sha256": {}}
     for name, source in [("train", rows), ("dev", dev)]:
         target = output / (name + ".jsonl")
-        write_rows(target, ({k: r[k] for k in ("id", "subject", "question", "answer")} for r in source))
+        write_rows(
+            target,
+            ({k: r[k] for k in ("id", "subject", "question", "answer", "tool_subject") if k in r} for r in source),
+        )
         metadata["sha256"][name] = sha256(target.read_bytes()).hexdigest()
     (output / "checks.json").write_text(dumps(metadata) + "\n", encoding="utf8")
 
@@ -323,6 +347,7 @@ def main():
     p.add_argument("--rpm", type=float, default=0, help="optional requests-per-minute throttle")
     p.add_argument("--max-tokens", type=int, default=256, help="completion max_tokens (raise for reasoning teachers)")
     p.add_argument("--workers", type=int, default=1, help="parallel API workers (default 1)")
+    p.add_argument("--retries", type=int, default=0, help="bounded retries with backoff on transient network/5xx errors")
     p.add_argument("--skip-errors", action="store_true", help="log failed IDs to .errors.jsonl instead of aborting")
     p.add_argument("--core", type=Path, help="optional SharedCore DLL/SO for programmatic calculation check")
     p.add_argument("--execute", action="store_true", help="send training questions to the configured provider")
@@ -353,6 +378,7 @@ def main():
             max_tokens=a.max_tokens,
             workers=a.workers,
             skip_errors=a.skip_errors,
+            retries=a.retries,
         )
     if a.action == "sample":
         write_rows(a.out, audit(rows))
