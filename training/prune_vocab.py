@@ -364,8 +364,8 @@ def rewrite_tokenizer_json(tok_json, kept_ids, old_to_new):
     return new_tok, pre_sha
 
 
-def rewrite_tokenizer_config(tok_cfg, old_to_new):
-    """Remap integer string keys in tokenizer_config.json added_tokens_decoder."""
+def rewrite_tokenizer_config(tok_cfg, old_to_new, kept_contents=None):
+    """Remap added_tokens_decoder keys and drop pruned special tokens."""
     out = json.loads(json.dumps(tok_cfg))
     decoder = out.get("added_tokens_decoder")
     if isinstance(decoder, dict):
@@ -378,6 +378,18 @@ def rewrite_tokenizer_config(tok_cfg, old_to_new):
             if oid in old_to_new:
                 remapped[str(old_to_new[oid])] = v
         out["added_tokens_decoder"] = dict(sorted(remapped.items(), key=lambda kv: int(kv[0])))
+    if kept_contents is not None:
+        if isinstance(out.get("additional_special_tokens"), list):
+            out["additional_special_tokens"] = [
+                t for t in out["additional_special_tokens"] if t in kept_contents
+            ]
+        extra = out.get("extra_special_tokens")
+        if isinstance(extra, dict):
+            out["extra_special_tokens"] = {
+                k: v for k, v in extra.items() if v in kept_contents
+            }
+        elif isinstance(extra, list):
+            out["extra_special_tokens"] = [t for t in extra if t in kept_contents]
     return out
 
 
@@ -594,10 +606,11 @@ def execute(args, root=Path(".")):
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    kept_contents = set(new_tok["model"]["vocab"]) | {e["content"] for e in new_tok.get("added_tokens", ())}
     tok_cfg_path = src_dir / "tokenizer_config.json"
     if tok_cfg_path.exists():
         tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
-        new_tok_cfg = rewrite_tokenizer_config(tok_cfg, old_to_new)
+        new_tok_cfg = rewrite_tokenizer_config(tok_cfg, old_to_new, kept_contents=kept_contents)
         (out_dir / "tokenizer_config.json").write_text(
             json.dumps(new_tok_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -615,6 +628,15 @@ def execute(args, root=Path(".")):
         new_gen = remap_config_ids(gen_cfg, old_to_new, strip_vision=False)
         (out_dir / "generation_config.json").write_text(
             json.dumps(new_gen, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    from transformers import AutoTokenizer
+
+    check_tok = AutoTokenizer.from_pretrained(str(out_dir), trust_remote_code=False)
+    max_tok_id = max(check_tok.vocab.values())
+    if max_tok_id >= len(kept_ids):
+        raise ValueError(
+            f"裁剪后 tokenizer ID 越界: max_id={max_tok_id}, len(vocab)={len(check_tok.vocab)}, kept={len(kept_ids)}"
         )
 
     shapes, stripped = _slice_hf_weights(

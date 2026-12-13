@@ -171,12 +171,20 @@ class PruneVocabTests(unittest.TestCase):
                 str(eos_id): {"content": "<|endoftext|>"},
                 "999999": {"content": "<|image_pad|>"},
             },
+            "additional_special_tokens": ["<|im_start|>", "<|im_end|>", "<|image_pad|>", "<|audio_pad|>"],
+            "extra_special_tokens": {
+                "vision_bos_token": "<|im_start|>",
+                "audio_token": "<|audio_pad|>",
+            },
         }
-        remapped_tc = pv.rewrite_tokenizer_config(tok_cfg, old_to_new)
+        kept_contents = set(new_tok["model"]["vocab"]) | {e["content"] for e in new_tok["added_tokens"]}
+        remapped_tc = pv.rewrite_tokenizer_config(tok_cfg, old_to_new, kept_contents=kept_contents)
         self.assertEqual(
             remapped_tc["added_tokens_decoder"],
             {str(old_to_new[eos_id]): {"content": "<|endoftext|>"}},
         )
+        self.assertEqual(remapped_tc["additional_special_tokens"], ["<|im_start|>", "<|im_end|>"])
+        self.assertEqual(remapped_tc["extra_special_tokens"], {"vision_bos_token": "<|im_start|>"})
 
     def test_weight_shape_validation(self):
         old_to_new = {0: 0, 1: 1, 2: 2, 3: 3}
