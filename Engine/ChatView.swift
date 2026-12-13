@@ -172,14 +172,18 @@ private struct LocalModel: Decodable, Identifiable {
             prompt += "<|im_start|>user\n\(plain(turn.question))<|im_end|>\n"
             prompt += "<|im_start|>assistant\n\(plain(turn.answer))<|im_end|>\n"
         }
-        var context = ""
+        var userTurn = plain(input)
         if knowledge && subject != .general {
-            let json = Lab.decode(awai_search(subject.rawValue, input))
-            if json["ok"] as? Bool == true, let card = json["answer"] as? String {
-                context = "可参考本地知识（无关则忽略）\n\(plain(String(card.prefix(120))))\n"
+            let deterministic = Lab.decode(awai_solve(subject.rawValue, input))["ok"] as? Bool == true
+            if !deterministic {
+                let json = Lab.decode(awai_search(subject.rawValue, input))
+                let topScore = ((json["hits"] as? [[String: Any]])?.first?["bm25"] as? Double) ?? 0
+                if json["ok"] as? Bool == true, topScore <= -4.5, let card = json["answer"] as? String {
+                    userTurn = "题目：\(userTurn)\n参考知识（仅作提示，无关请忽略，只解原题）：\(plain(String(card.prefix(120))))"
+                }
             }
         }
-        prompt += "<|im_start|>user\n\(context)\(plain(input))<|im_end|>\n<|im_start|>assistant\n"
+        prompt += "<|im_start|>user\n\(userTurn)<|im_end|>\n<|im_start|>assistant\n"
         if sampling != 0 {
             if !deep { prompt += "<think>\n\n</think>\n\n" }
             else if family == "qwen35" { prompt += "<think>\n" }

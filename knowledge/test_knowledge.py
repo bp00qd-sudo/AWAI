@@ -43,6 +43,10 @@ class KnowledgeTests(unittest.TestCase):
                 self.assertEqual(chap_hit["hits"][0]["chapter"],"解析几何")
                 self.assertFalse(CORE.call("awai_search","math/概率统计","离心率")["ok"])
                 self.assertFalse(CORE.call("awai_search","math","洛伦兹力")["ok"])
+                self.assertFalse(CORE.call("awai_search","math","2x+11=3")["ok"])
+                self.assertFalse(CORE.call("awai_search","math","解 2x+11=3")["ok"])
+                self.assertTrue(CORE.call("awai_search","biology","DNA")["ok"])
+                self.assertTrue(CORE.call("awai_search","chemistry","pH")["ok"])
                 self.assertEqual(CORE.call("awai_search","math","判别式")["source"],"builtin")
             finally:
                 CORE.lib.awai_close_knowledge()

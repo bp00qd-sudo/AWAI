@@ -4,7 +4,49 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'benchmarks'))
-from host import Engine  # noqa: E402
+from host import Core, Engine  # noqa: E402
+
+
+def quick_math(e, user_turn):
+    prompt = ("<|im_start|>system\n请用中文简答，先给结论。条件不足请说明。高考数学。检查定义域与解，列关键算式。<|im_end|>\n"
+              f"<|im_start|>user\n{user_turn}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    if not e.start(e.ctx, prompt.encode(), 96, 0, False, None, 0):
+        raise RuntimeError(e.error().decode())
+    for _ in range(256):
+        code = e.step(e.ctx, 2, False)
+        if code < 0:
+            raise RuntimeError(e.error().decode())
+        if code:
+            break
+    answer = e.answer(e.ctx).decode().strip()
+    stats = e.stats(e.ctx)
+    if code != 1 or stats.thinking or not answer:
+        raise RuntimeError(f"Qwen3 quick math failed: code={code} answer={answer!r}")
+    return answer
+
+
+def check_rag_gating(e, core_path, index_path):
+    core = Core(core_path)
+    core.open_index(index_path)
+    if core.call(core.search, 'math', '2x+11=3')['ok']:
+        raise RuntimeError("Noisy equation 2x+11=3 unexpectedly matched FTS5")
+    for text in ('2x+11=3', '解方程 2x+11=3'):
+        solved = core.call(core.solve, 'math', text)
+        if not solved.get('ok'):
+            raise RuntimeError(f"Expected SharedCore to solve {text!r}")
+        user_turn = text
+        ans = quick_math(e, user_turn)
+        print("rag_gated", repr(text), "->", repr(ans))
+        if '-4' not in ans:
+            raise RuntimeError(f"Qwen3 solved wrong equation for {text!r}: {ans!r}")
+    ellipse_q = '已知椭圆 x^2/25+y^2/9=1，求离心率'
+    hit = core.call(core.search, 'math', ellipse_q)
+    hits = hit.get('hits') or []
+    if not hit.get('ok') or not hits or hits[0].get('bm25', 0) > -4.5:
+        raise RuntimeError(f"Expected strong ellipse hit, got {hit!r}")
+    user_turn = f"题目：{ellipse_q}\n参考知识（仅作提示，无关请忽略，只解原题）：{hit['answer'][:120]}"
+    ans = quick_math(e, user_turn)
+    print("rag_ellipse", repr(ans))
 
 
 def trial(e, mode):
@@ -38,11 +80,15 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', type=Path, required=True)
     parser.add_argument('--model', type=Path, required=True)
+    parser.add_argument('--core', type=Path)
+    parser.add_argument('--index', type=Path)
     args = parser.parse_args()
     args.ctx, args.threads, args.kv = 1024, 2, 0
     engine = Engine(args, 'qwen3')
     try:
         for mode in ('quick', 'deep', 'skip'):
             trial(engine, mode)
+        if args.core and args.index:
+            check_rag_gating(engine, args.core, args.index)
     finally:
         engine.close(engine.ctx)

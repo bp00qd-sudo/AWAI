@@ -95,11 +95,28 @@ bool split(const string &s, std::vector<string> &tokens) {
     return true;
 }
 
+bool isQueryToken(const string &t) {
+    if (t.empty()) return false;
+    bool ascii = true;
+    int letters = 0;
+    for (unsigned char c : t) {
+        if (c >= 128) { ascii = false; break; }
+        if (c >= 'a' && c <= 'z') ++letters;
+    }
+    if (!ascii) return true;
+    // Reject pure numbers ("3", "11"), single variables ("x"), and algebraic
+    // monomials ("2x", "5x") that pollute OR queries, while keeping domain terms
+    // such as "dna", "atp", "ph", "h2o", "co2", "nacl", "sin", "3sigma".
+    return t.size() >= 2 && ((t[0] >= 'a' && t[0] <= 'z') || letters >= 2);
+}
+
 string tokenize(const string &s, bool query=false) {
     std::vector<string> tokens;
     if (!split(s,tokens)) return {};
     string result;
     if (query) {
+        tokens.erase(std::remove_if(tokens.begin(), tokens.end(),
+            [](const string &t) { return !isQueryToken(t); }), tokens.end());
         std::sort(tokens.begin(),tokens.end());
         tokens.erase(std::unique(tokens.begin(),tokens.end()),tokens.end());
         if (tokens.size() > 64) tokens.resize(64);

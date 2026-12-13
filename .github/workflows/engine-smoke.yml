@@ -33,7 +33,7 @@ jobs:
       - name: Check Qwen3 quick, deep and early answers on CPU
         run: |
           python models/fetch.py qwen3
-          python Engine/test_thinking.py --engine build/host/libawaihost.so --model build/models/Qwen3-0.6B-Q4_K_M.gguf
+          python Engine/test_thinking.py --engine build/host/libawaihost.so --model build/models/Qwen3-0.6B-Q4_K_M.gguf --core build/host/core/libawaicore.so --index knowledge/awai.sqlite
       - uses: actions/upload-artifact@v6
         if: always()
         with:

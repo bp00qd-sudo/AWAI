@@ -31,6 +31,10 @@ int main(void) {
     NO(awai_search("biology", "!!\"* :() "));
     NO(awai_search("biology", "\xf0\x80\xc0"));
     NO(awai_search("not-a-mode", "函数"));
+    NO(awai_search("math", "2x+11=3"));
+    NO(awai_search("math", "解 2x+11=3"));
+    NO(awai_search("math", "x^2-5x+6=0"));
+    NO(awai_search("physics", "m=2,a=3,F=?"));
     YES(awai_solve("math", "x²-5x+6=0"), "x=2 或 3");
     YES(awai_solve("math", "求导:f(x)=2x³-3x²+x-7"), "f'(x)=6x^2-6x+1");
     YES(awai_solve("math", "求导:-x^4+x^4+3"), "f'(x)=0");

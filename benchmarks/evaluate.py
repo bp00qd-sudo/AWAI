@@ -164,8 +164,10 @@ def ask(r, args, core, engine):
         return dict(status="unsupported", answer="", tool="none")
     if args.knowledge and s != "general":
         card = core.call(core.search, s, q)
-        if card.get("ok"):
-            q = "可参考本地知识（无关则忽略）\n" + card["answer"][:120] + "\n" + q
+        hits = card.get("hits") or []
+        top_score = hits[0].get("bm25", 0) if hits else 0
+        if card.get("ok") and top_score <= -4.5:
+            q = f"题目：{q}\n参考知识（仅作提示，无关请忽略，只解原题）：{card['answer'][:120]}"
     extra = {"choice": "只输出所选的大写选项字母。", "numeric": "只输出数值及题目要求的单位。", "manual": ""}
     return engine.generate(system(s) + extra[r["kind"]], q)
 
