@@ -1,6 +1,7 @@
 """Local study-data checks and optional, explicitly enabled Chat Completions requests."""
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes as c
 from hashlib import sha256
 import json
@@ -8,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
+import threading
 import time
 import unicodedata
 from urllib.parse import urlsplit
@@ -113,7 +116,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def ask(row, model, base, key):
+def ask(row, model, base, key, max_tokens=256):
     url = urlsplit(base)
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError("OPENAI_BASE_URL 必须为 HTTPS 接口根路径")
@@ -121,26 +124,55 @@ def ask(row, model, base, key):
         {"role": "system", "content": system(row["subject"]) + "仅给可核验的简短解答，控制在150字内。"},
         {"role": "user", "content": row["question"]},
     ]
-    body = dict(model=model, messages=prompts, max_tokens=256, temperature=.2)
-    req = Request(base.rstrip("/") + "/chat/completions", data=dumps(body).encode(),
-                  headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-    with build_opener(NoRedirect()).open(req, timeout=60) as response:
+    body = dict(model=model, messages=prompts, max_tokens=int(max_tokens), temperature=.2)
+    req = Request(
+        base.rstrip("/") + "/chat/completions",
+        data=dumps(body).encode(),
+        headers={
+            "Authorization": "Bearer " + key,
+            "Content-Type": "application/json",
+            "User-Agent": "AWAI/7.2",
+        },
+    )
+    with build_opener(NoRedirect()).open(req, timeout=90) as response:
         reply = json.loads(response.read(2_000_000))
     choice = reply["choices"][0]
     ans = choice["message"]["content"]
     if choice.get("finish_reason") != "stop" or not isinstance(ans, str) or not ans.strip():
-        raise ValueError("答复为空或截断，停止后续调用")
+        raise ValueError(f"答复为空或截断 (finish_reason={choice.get('finish_reason')})，停止后续调用")
     if any(s in ans.lower() for s in ("<think>", "</think>", "<|")):
         raise ValueError("答复包含模板或思考标记，停止后续调用")
     usage = reply.get("usage") or {}
-    return dict(id=row["id"], subject=row["subject"], question=row["question"], answer=ans.strip(),
-                teacher=model, prompt_tokens=usage.get("prompt_tokens"),
-                completion_tokens=usage.get("completion_tokens"))
+    out = dict(
+        id=row["id"],
+        subject=row["subject"],
+        question=row["question"],
+        answer=ans.strip(),
+        teacher=model,
+        prompt_tokens=usage.get("prompt_tokens"),
+        completion_tokens=usage.get("completion_tokens"),
+    )
+    for extra in ("tool_input", "tool_subject", "expected_snippet"):
+        if extra in row:
+            out[extra] = row[extra]
+    return out
 
 
-def distill(rows, path, limit, reserve, budget, execute=False, resume=False, rpm=0):
-    if limit < 1 or not (0 <= reserve <= budget and math.isfinite(budget)) or rpm < 0:
-        raise ValueError("调用预算或频率限制参数无效")
+def distill(
+    rows,
+    path,
+    limit,
+    reserve,
+    budget,
+    execute=False,
+    resume=False,
+    rpm=0,
+    max_tokens=256,
+    workers=1,
+    skip_errors=False,
+):
+    if limit < 1 or not (0 <= reserve <= budget and math.isfinite(budget)) or rpm < 0 or workers < 1 or max_tokens < 32:
+        raise ValueError("调用预算、并发或生成长度参数无效")
     target = Path(path)
     done_ids = set()
     if resume and target.exists():
@@ -168,11 +200,68 @@ def distill(rows, path, limit, reserve, budget, execute=False, resume=False, rpm
     target.parent.mkdir(parents=True, exist_ok=True)
     mode = "a" if resume else "x"
     delay = (60.0 / rpm) if rpm > 0 else 0.0
-    with target.open(mode, encoding="utf8", newline="\n") as stream:
-        for idx, row in enumerate(batch):
-            if idx > 0 and delay > 0:
-                time.sleep(delay)
-            print(dumps(ask(row, model, base, key)), file=stream, flush=True)
+    err_path = target.with_name(target.name + ".errors.jsonl")
+
+    def call_one(row):
+        return ask(row, model, base, key) if max_tokens == 256 else ask(row, model, base, key, max_tokens=max_tokens)
+
+    if workers == 1:
+        with target.open(mode, encoding="utf8", newline="\n") as stream:
+            for idx, row in enumerate(batch):
+                if idx > 0 and delay > 0:
+                    time.sleep(delay)
+                try:
+                    print(dumps(call_one(row)), file=stream, flush=True)
+                except Exception as exc:
+                    if not skip_errors:
+                        raise
+                    with err_path.open("a", encoding="utf8", newline="\n") as ef:
+                        print(dumps({"id": row["id"], "error": str(exc)}), file=ef, flush=True)
+        return
+
+    write_lock = threading.Lock()
+    rate_lock = threading.Lock()
+    next_slot = [0.0]
+    done_count = [0]
+    err_count = [0]
+
+    def worker(row):
+        if delay > 0:
+            with rate_lock:
+                now = time.monotonic()
+                wait = max(0.0, next_slot[0] - now)
+                next_slot[0] = max(now, next_slot[0]) + delay
+            if wait > 0:
+                time.sleep(wait)
+        return call_one(row)
+
+    with target.open(mode, encoding="utf8", newline="\n") as stream, ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {pool.submit(worker, row): row for row in batch}
+        for fut in as_completed(futs):
+            row = futs[fut]
+            try:
+                res = fut.result()
+                with write_lock:
+                    print(dumps(res), file=stream, flush=True)
+                    done_count[0] += 1
+                    if done_count[0] % 50 == 0 or done_count[0] == len(batch):
+                        print(
+                            f"[distill] {done_count[0]}/{len(batch)} ok (errors={err_count[0]})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            except Exception as exc:
+                if not skip_errors:
+                    raise
+                with write_lock:
+                    err_count[0] += 1
+                    with err_path.open("a", encoding="utf8", newline="\n") as ef:
+                        print(dumps({"id": row["id"], "error": str(exc)}), file=ef, flush=True)
+    print(
+        f"[distill] finished: {done_count[0]}/{len(batch)} ok (errors={err_count[0]})",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def verify_with_core(rows, core_path):
@@ -232,6 +321,9 @@ def main():
     p.add_argument("--reserve-cny", type=float)
     p.add_argument("--resume", action="store_true", help="skip IDs already written in --out and append")
     p.add_argument("--rpm", type=float, default=0, help="optional requests-per-minute throttle")
+    p.add_argument("--max-tokens", type=int, default=256, help="completion max_tokens (raise for reasoning teachers)")
+    p.add_argument("--workers", type=int, default=1, help="parallel API workers (default 1)")
+    p.add_argument("--skip-errors", action="store_true", help="log failed IDs to .errors.jsonl instead of aborting")
     p.add_argument("--core", type=Path, help="optional SharedCore DLL/SO for programmatic calculation check")
     p.add_argument("--execute", action="store_true", help="send training questions to the configured provider")
     a = p.parse_args()
@@ -249,7 +341,19 @@ def main():
     if a.action == "distill":
         if a.budget_cny is None or a.reserve_cny is None:
             p.error("显式指定 --budget-cny 和 --reserve-cny")
-        distill(rows, a.out, a.limit, a.reserve_cny, a.budget_cny, a.execute, resume=a.resume, rpm=a.rpm)
+        distill(
+            rows,
+            a.out,
+            a.limit,
+            a.reserve_cny,
+            a.budget_cny,
+            a.execute,
+            resume=a.resume,
+            rpm=a.rpm,
+            max_tokens=a.max_tokens,
+            workers=a.workers,
+            skip_errors=a.skip_errors,
+        )
     if a.action == "sample":
         write_rows(a.out, audit(rows))
     if a.action == "prepare":

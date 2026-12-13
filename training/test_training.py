@@ -124,6 +124,31 @@ class DataChecks(unittest.TestCase):
             loaded = dp.load(path, answers=True)
             self.assertEqual([r["id"] for r in loaded], ["a", "b"])
 
+            p2 = Path(folder) / "parallel.jsonl"
+            def fake_ask(r, model, base, key, max_tokens=256):
+                if r["id"] == "bad":
+                    raise RuntimeError("transient")
+                return {**r, "answer": f"ok-{max_tokens}"}
+
+            with patch.dict(os.environ, env), patch("data_pipeline.ask", side_effect=fake_ask):
+                dp.distill(
+                    [row(key="x1"), row(key="bad"), row(key="x2")],
+                    p2,
+                    10,
+                    0.0,
+                    1.0,
+                    execute=True,
+                    resume=True,
+                    max_tokens=1024,
+                    workers=2,
+                    skip_errors=True,
+                )
+            got = {r["id"]: r["answer"] for r in dp.load(p2, answers=True)}
+            self.assertEqual(got, {"x1": "ok-1024", "x2": "ok-1024"})
+            err_lines = (Path(folder) / "parallel.jsonl.errors.jsonl").read_text(encoding="utf8").splitlines()
+            self.assertEqual(len(err_lines), 1)
+            self.assertEqual(json.loads(err_lines[0])["id"], "bad")
+
     def test_subject_lora_preview_filtering_and_qwen35_safety(self):
         rows = [
             row(subject="math", key="m1"),
