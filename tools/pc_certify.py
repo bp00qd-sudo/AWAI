@@ -202,7 +202,18 @@ def _check_smoke_row(row, answer):
     return bool(answer.strip())
 
 
-def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, threads, lora=None, lora_scale=1.0):
+def _gate3_model(
+    engine_path,
+    core_path,
+    index_path,
+    model_path,
+    family,
+    ctx,
+    threads,
+    seconds=300,
+    lora=None,
+    lora_scale=1.0,
+):
     core = Core(core_path)
     core.open_index(Path(index_path))
 
@@ -215,7 +226,7 @@ def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, th
     args.ctx = int(ctx)
     args.kv = 0
     args.threads = int(threads)
-    args.seconds = 120
+    args.seconds = int(seconds)
     args.tokens = 256
     args.deep = False
     args.lora = Path(lora) if lora else None
@@ -308,12 +319,28 @@ def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, th
         if not el_ok:
             raise RuntimeError(f"{Path(model_path).name} failed ellipse check: {el_res!r}")
 
-        # 3. Quick 1+1 check + deep + skip check
+        # 3. Quick 1+1 check (+ single deep fallback probe if untuned low-bit quick misses)
         args.tokens = 96
         q_res = eng.generate("请用中文简答，先给结论。条件不足请说明。", "1+1等于几？只回答数字。")
-        if q_res["status"] != "complete" or "2" not in q_res["answer"]:
-            raise RuntimeError(f"{Path(model_path).name} failed quick 1+1 check: {q_res!r}")
-        results["quick_1plus1"] = {"ok": True, "answer": q_res["answer"], "eval_ms": q_res["metrics"]["eval_ms"]}
+        q_ok = (q_res["status"] == "complete" and "2" in q_res["answer"])
+        q_entry = {
+            "ok": q_ok,
+            "status": q_res["status"],
+            "answer": q_res["answer"],
+            "eval_ms": round(float(q_res["metrics"]["eval_ms"]), 1),
+        }
+        if not q_ok:
+            args.deep = True
+            args.tokens = 256
+            try:
+                q_deep = eng.generate("请用中文简答，先给结论。条件不足请说明。", "1+1等于几？只回答数字。")
+            finally:
+                args.deep = False
+                args.tokens = 96
+            q_entry["deep_ok"] = ("2" in q_deep["answer"])
+            q_entry["deep_answer"] = q_deep["answer"]
+            q_entry["deep_eval_ms"] = round(float(q_deep["metrics"]["eval_ms"]), 1)
+        results["quick_1plus1"] = q_entry
 
         # 4. 5-subject smoke suite (benchmarks/smoke.jsonl)
         args.tokens = 256
@@ -368,9 +395,7 @@ def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, th
             "total": len(smoke_out),
             "cases": smoke_out,
         }
-        results["ok"] = (stem_passed == 4 and sm_g_nonempty)
-        if not results["ok"]:
-            raise RuntimeError(f"{Path(model_path).name} smoke_5subject failed: {smoke_out}")
+        results["ok"] = (stem_passed == 4 and sm_g_nonempty and q_ok)
     finally:
         eng.close(eng.ctx)
     return results
@@ -389,8 +414,8 @@ def _collect_models(args):
         seen.add(p)
         candidates.append((p, infer_family(p, fam)))
 
-    if args.model:
-        add_model(args.model, args.family)
+    for mpath in (args.model or ()):
+        add_model(mpath, args.family)
     if args.models_dir:
         mdir = Path(args.models_dir).resolve()
         if not mdir.exists():
@@ -434,10 +459,17 @@ def _write_summary_md(report, out_path):
     Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _flush_report(report, out_dir):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _write_summary_md(report, out_dir / "summary.md")
+
+
 def cmd_certify(args):
     core_path, engine_path = discover_host_binaries(args.host_dir)
     index_path = ensure_index(args.index, core_path)
     models = _collect_models(args)
+    out_dir = Path(args.out).resolve()
 
     report = {
         "host_os": sys.platform,
@@ -449,8 +481,10 @@ def cmd_certify(args):
         "gate3_models": [],
         "overall_ok": False,
     }
+    _flush_report(report, out_dir)
 
     for model_path, family in models:
+        print(f"[certify] Running {model_path.name} (family={family})...", file=sys.stderr, flush=True)
         if family == "mnn":
             report["gate2_mnn"] = _gate2_mnn(engine_path, model_path)
         else:
@@ -462,19 +496,18 @@ def cmd_certify(args):
                 family,
                 args.ctx,
                 args.threads,
+                seconds=args.seconds,
                 lora=args.lora,
                 lora_scale=args.lora_scale,
             )
             report["gate3_models"].append(res)
+        _flush_report(report, out_dir)
 
     report["overall_ok"] = bool(report["gate1_core"]["ok"]) and all(
         m["ok"] for m in report["gate3_models"]
     ) and (report["gate2_mnn"] is None or bool(report["gate2_mnn"]["ok"]))
 
-    out_dir = Path(args.out).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    _write_summary_md(report, out_dir / "summary.md")
+    _flush_report(report, out_dir)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if not report["overall_ok"]:
         raise SystemExit(1)
@@ -485,7 +518,7 @@ def cmd_chat(args):
     index_path = ensure_index(args.index, core_path)
     family = infer_family(args.model, args.family)
     core = Core(core_path)
-    core.open_index(index_path)
+    core.open_index(Path(index_path))
 
     class Opts:
         pass
@@ -496,7 +529,7 @@ def cmd_chat(args):
     opts.ctx = int(args.ctx)
     opts.kv = 0
     opts.threads = int(args.threads)
-    opts.seconds = 120
+    opts.seconds = int(args.seconds)
     opts.tokens = 512 if args.deep else 256
     opts.deep = bool(args.deep)
     opts.lora = Path(args.lora) if args.lora else None
@@ -560,12 +593,13 @@ def parse(argv=None):
     c.add_argument("--host-dir", type=Path, required=True)
     c.add_argument("--index", type=Path, default=ROOT / "knowledge" / "awai.sqlite")
     c.add_argument("--models-dir", type=Path)
-    c.add_argument("--model", type=Path)
+    c.add_argument("--model", type=Path, action="append")
     c.add_argument("--family", choices=["mnn", "qwen25", "qwen3", "qwen35"])
     c.add_argument("--lora", type=Path)
     c.add_argument("--lora-scale", type=float, default=1.0)
     c.add_argument("--ctx", type=int, default=1024)
     c.add_argument("--threads", type=int, default=2)
+    c.add_argument("--seconds", type=int, default=300)
     c.add_argument("--out", type=Path, required=True)
 
     ch = sub.add_parser("chat", help="Interactive or single-shot local PC chat using Watch engine")
@@ -581,6 +615,7 @@ def parse(argv=None):
     ch.add_argument("--deep", action="store_true")
     ch.add_argument("--ctx", type=int, default=1024)
     ch.add_argument("--threads", type=int, default=2)
+    ch.add_argument("--seconds", type=int, default=300)
     ch.add_argument("--question")
     return p.parse_args(argv)
 
