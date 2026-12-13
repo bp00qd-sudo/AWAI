@@ -1,6 +1,6 @@
 # AWAI v7.2 实施记录与 Apple Watch 真机验收
 
-**当前进度**　提交 [b8f6fd3](https://github.com/bp00qd-sudo/AWAI/commit/b8f6fd39a0900ae2b1fab7b165c0f244d88a16cf) 已在 GitHub Actions 上生成四个未签名 IPA，Windows 已对下载的原包逐一校验（160 张分章节知识卡、arm64 Mach-O、libc++ 链接、SQLite 符号隔离及 A/B ATS 对照均通过）。主机 CPU 已通过真实 MNN-Pocket 与 Qwen3-0.6B 权重冒烟测试（覆盖严格 JSON GBNF 四科工具调用、思考/提前结束与重复循环防护、贪心快照恢复与合成 LoRA 装卸）。**Apple Watch Series 10 的签名安装、离线推理、持续运行和解题效果仍待实测。** 当前没有正式学科训练结果或独立盲测成绩。
+**当前进度**　提交 [0811816](https://github.com/bp00qd-sudo/AWAI/commit/08118160bc710e2b7062a9d54e66327b8bba6027) 已在 GitHub Actions 上生成四个未签名 IPA，Windows 已对下载的原包逐一校验（160 张分章节知识卡、arm64 Mach-O、libc++ 链接、SQLite 符号隔离及 A/B ATS 对照均通过）。主机 CPU 已通过真实 MNN-Pocket 与 Qwen3-0.6B 权重冒烟测试（修复 `2x+11=3` 知识库检索串题干扰后，覆盖确定性求解直出、严格 JSON GBNF 四科工具调用、思考/提前结束与重复循环防护、贪心快照恢复与合成 LoRA 装卸），并已新增默认面向 `Qwen3.5-0.8B` 的词表裁剪（49,152）、高考 `imatrix` 量化、四科安全层 LoRA 训练导出及 Colab T4 协作笔记本（`training/colab_pruned_lora.ipynb`）。**Apple Watch Series 10 的签名安装、离线推理、持续运行和解题效果仍待实测。** 当前没有正式学科训练结果或独立盲测成绩。
 
 目标设备为 Apple Watch Series 10，按 2 GB 内存、64 GB 存储、watchOS 27.2.1 规划，以 P1 记录为准。个人侧载，无需 App Store。Windows 和 iPhone 用于安装、更新、导入资源和取回日志。模型权重、检索库、计算工具和作答逻辑均在表内，设计目标是准备完毕后断网、断开手机仍能答题。
 
@@ -12,10 +12,10 @@ v7.2 是本技术文档与验收方案的版本。该批 IPA 的营销版本为 
 
 | 文件 | 本批字节数 | 用途 |
 | --- | ---: | --- |
-| `AWAI-engine-A.ipa` | 3,591,609 | **首次使用推荐**。离线问答、学科工具、资源导入与真机测试，默认网络策略 |
-| `AWAI-engine-B.ipa` | 3,591,670 | 同一推理功能，表端增加局域网 ATS 声明 |
-| `AWAI-probe-A.ipa` | 1,575,924 | 安装、传输和学科工具诊断，默认网络策略，无模型问答 |
-| `AWAI-probe-B.ipa` | 1,575,975 | 同一诊断功能，表端增加局域网 ATS 声明 |
+| `AWAI-engine-A.ipa` | 3,591,998 | **首次使用推荐**。离线问答、学科工具、资源导入与真机测试，默认网络策略 |
+| `AWAI-engine-B.ipa` | 3,592,052 | 同一推理功能，表端增加局域网 ATS 声明 |
+| `AWAI-probe-A.ipa` | 1,576,252 | 安装、传输和学科工具诊断，默认网络策略，无模型问答 |
+| `AWAI-probe-B.ipa` | 1,576,310 | 同一诊断功能，表端增加局域网 ATS 声明 |
 
 A/B 只区分 Watch 端的 App Transport Security 配置。B 仅设置 `NSAllowsLocalNetworking=true`，其对目标 watchOS 的实际影响由 P7 对照。两种配置均不放开任意网络请求，均可走 iPhone 传输。四包共用应用标识，一次装一个。换包前保留原件并导出日志。
 
@@ -25,7 +25,7 @@ A/B 只区分 Watch 端的 App Transport Security 配置。B 仅设置 `NSAllows
 2. 保留解压后的 `.ipa`、同名 `.json`、`.sha256`。Windows 在项目根目录运行以下命令，使用带 FTS5 和 SQLite 反序列化功能的 Python 3.11+。示例目录对应本批下载位置（同步存于 `artifacts/`），可替换为实际目录。第二条命令下载约 192 MB 的 MNN 文本模型，按固定版本、长度和完整 SHA-256 校验。**IPA 里没有模型权重**。
 
 ```powershell
-python tools/verify_ipa.py artifacts --revision b8f6fd39a0900ae2b1fab7b165c0f244d88a16cf
+python tools/verify_ipa.py artifacts --revision 08118160bc710e2b7062a9d54e66327b8bba6027
 python models/fetch.py mnn
 ```
 
