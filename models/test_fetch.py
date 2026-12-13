@@ -8,9 +8,10 @@ import unittest
 from unittest.mock import patch
 
 try:
-    from . import fetch
+    from . import fetch, adapters
 except ImportError:
     import fetch
+    import adapters
 
 
 class Reply(BytesIO):
@@ -79,6 +80,30 @@ class CatalogTests(unittest.TestCase):
         for name in ["../test.gguf", "C:x.gguf", "temp.txt", ".hidden.gguf", "a\\b.gguf"]:
             with self.assertRaises(ValueError):
                 fetch.check_name(name)
+
+    def test_adapters(self):
+        import struct
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "biology.gguf"
+            def string(value):
+                return struct.pack("<Q",len(value)) + value.encode()
+            header = b"GGUF" + struct.pack("<IQQ",3,2,3)
+            for k,v in (("general.type","adapter"),("adapter.type","lora"),("general.architecture","qwen3")):
+                header += string(k) + struct.pack("<I",8) + string(v)
+            path.write_bytes(header)
+            models = json.loads(fetch.MANIFEST.read_text(encoding="utf8"))
+            row = ["mnn","biology",str(path),"0.75"]
+            result = adapters.catalog(models,[row])[0]
+            self.assertEqual(result["filename"], path.name)
+            self.assertEqual(result["sha256"],hashlib.sha256(header).hexdigest())
+            self.assertEqual(result["scale"],0.75)
+            self.assertEqual(result["base_sha256"], next(m["sha256"] for m in models if m["id"]=="mnn"))
+            for invalid in (["qwen25",*row[1:]], ["mnn","general",*row[2:]],
+                            [*row[:3],"nan"], [*row[:3],"0"]):
+                with self.assertRaises(ValueError):
+                    adapters.catalog(models,[invalid])
+            with self.assertRaises(ValueError):
+                adapters.catalog(models,[row,row])
 
 
 if __name__ == "__main__":

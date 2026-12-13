@@ -1,12 +1,14 @@
 #include "solvers.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <locale>
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using std::string;
@@ -168,6 +170,119 @@ public:
 
 using Values=std::map<string,double>;
 
+double signedNumber(const string &s, size_t &p) {
+    bool negative=s[p]=='-';
+    if (negative || s[p]=='+') ++p;
+    return (negative ? -1 : 1)*readNumber(s,p);
+}
+
+// Expanded terms only. In linear mode index 2 denotes y, otherwise x².
+using Terms = std::array<double, 13>;
+Terms expanded(const string &s, bool linear) {
+    Terms terms{};
+    require(!s.empty());
+    size_t p=0;
+    while (p<s.size()) {
+        int sign=s[p]=='-' ? -1 : 1;
+        if (s[p]=='+' || s[p]=='-') ++p;
+        else require(p==0);
+        bool number=digit(s[p]) || s[p]=='.';
+        double k=number ? readNumber(s,p) : 1;
+        bool product=s[p]=='*';
+        if (product) {
+            require(number);
+            ++p;
+        }
+        size_t degree=0;
+        if (s[p]=='x' || (linear && s[p]=='y')) {
+            degree=s[p++]=='x' ? 1 : 2;
+            if (!linear && s[p]=='^') {
+                ++p;
+                require(digit(s[p]));
+                degree=0;
+                while (digit(s[p])) {
+                    degree=degree*10+s[p++]-'0';
+                    require(degree<terms.size());
+                }
+            }
+        } else require(number && !product);
+        terms[degree]+=sign*k;
+        require(std::isfinite(terms[degree]));
+    }
+    return terms;
+}
+
+Solution derivative(string s) {
+    strip(s,"求导"); strip(s,":"); strip(s,"f(x)=");
+    const Terms a=expanded(s,false);
+    string result;
+    for (int i=12;i>=1;--i) {
+        double v=i*a[i];
+        if (!v) continue;
+        if (v<0) result+="-";
+        else if (!result.empty()) result+="+";
+        if (i==1 || std::abs(v)!=1) result+=fmt(std::abs(v));
+        if (i>=2) result+="x";
+        if (i>2) result+="^"+std::to_string(i-1);
+    }
+    return {"derivative",string("逐项使用幂函数求导法则，f'(x)=")+(result.empty()?"0":result)};
+}
+
+Solution linearSystem(string s) {
+    strip(s,"方程组"); strip(s,"组"); strip(s,":");
+    const size_t separator=s.find(';');
+    require(separator!=string::npos);
+    auto row=[](const string &equation) {
+        auto eq=equation.find('=');
+        require(eq!=string::npos);
+        Terms left=expanded(equation.substr(0,eq),true);
+        Terms right=expanded(equation.substr(eq+1),true);
+        for (int j=0;j<3;++j) {
+            left[j]-=right[j];
+            require(std::abs(left[j])<=1e6 && std::floor(left[j])==left[j]);
+        }
+        return left;
+    };
+    const auto a=row(s.substr(0,separator)), b=row(s.substr(separator+1));
+    // Integral coefficients capped at 1e6 give exact 2x2 determinants.
+    double d=a[1]*b[2]-b[1]*a[2];
+    double dx=a[2]*b[0]-b[2]*a[0], dy=a[0]*b[1]-b[0]*a[1];
+    if (!d) {
+        bool contradiction=dx || dy || (!a[1] && !a[2] && a[0]) || (!b[1] && !b[2] && b[0]);
+        return {"linear_system",contradiction ? "方程组无解。" : "方程组有无穷多组解。"};
+    }
+    return {"linear_system","系数行列式 Δ="+fmt(d)+"，x="+fmt(dx/d)+"，y="+fmt(dy/d)};
+}
+
+Solution dotProduct(string s) {
+    strip(s,"向量"); strip(s,"点积"); strip(s,"数量积"); strip(s,":");
+    replaceAll(s,"·",";");
+    size_t p=0;
+    auto vector=[&] {
+        require(s[p]=='(');
+        ++p;
+        std::array<double,3> v{};
+        size_t n=0;
+        for (;;) {
+            require(n<3);
+            v[n++]=signedNumber(s,p);
+            if (s[p]!=',') break;
+            ++p;
+        }
+        require(n>=2 && s[p]==')');
+        ++p;
+        return std::make_pair(v,n);
+    };
+    auto a=vector();
+    require(s[p]==';' || s[p]==',');
+    ++p;
+    auto b=vector();
+    require(p==s.size() && a.second==b.second);
+    double sum=0;
+    for (size_t i=0;i<a.second;++i) sum+=a.first[i]*b.first[i];
+    return {"dot_product","对应坐标相乘后相加，a·b="+fmt(sum)};
+}
+
 Values parameters(const string &s, string &requested) {
     Values values;
     size_t p = 0;
@@ -188,9 +303,7 @@ Values parameters(const string &s, string &requested) {
             requested=key;
             ++p;
         } else {
-            bool neg=s[p]=='-';
-            if (neg || s[p]=='+') ++p;
-            values[key]=(neg?-1:1)*readNumber(s,p);
+            values[key]=signedNumber(s,p);
         }
         if (p < s.size()) {
             require(s[p++]==',' && p<s.size());
@@ -227,14 +340,49 @@ Solution sequence(string s) {
 }
 
 Solution physics(string s) {
+    const bool horizontal=s.find("平抛")==0;
+    const bool incline=s.find("斜面")==0;
+    const bool gravity=s.find("重力")==0;
     const bool parallel=s.find("并联")==0;
     const bool circuit=parallel || s.find("串联")==0;
-    for (const auto &tag : {"牛顿第二定律","F=ma","U=IR","欧姆定律","匀变速","动能","串联","并联"}) strip(s,tag);
+    for (const auto &tag : {"牛顿第二定律","F=ma","U=IR","欧姆定律","匀变速","动能","串联","并联",
+                           "平抛","斜面","重力"}) strip(s,tag);
+    replaceAll(s,"θ","theta"); replaceAll(s,"μ","mu"); replaceAll(s,"v₀","v0");
+    if (incline) {
+        size_t angle=s.find("theta=");
+        if (angle!=string::npos) {
+            size_t end=s.find(',',angle);
+            if (end==string::npos) end=s.size();
+            if (s.compare(end-2,2,"°")==0) s.erase(end-2,2);
+        }
+    }
     if (!s.empty() && (s[0]==',' || s[0]==':')) s.erase(0,1);
     string requested;
     auto values=parameters(s,requested);
     auto get = [&](const string &key) { require(values.count(key)); return values.at(key); };
     auto accepts = [&](const string &key) { return requested.empty() || requested == key; };
+    if (horizontal) {
+        require(values.size()==3 && (accepts("x") || accepts("t")));
+        const double g=get("g"), h=get("h"), v=get("v0");
+        require(g>0 && h>=0 && v>=0);
+        double t=std::sqrt(2*h/g);
+        return {"horizontal","忽略空气阻力，t=√(2h/g)="+fmt(t)+" s，水平位移 x=v₀t="+fmt(v*t)+" m"};
+    }
+    if (incline) {
+        require(values.size()==(values.count("mu") ? 3u : 2u) && accepts("a"));
+        const double theta=get("theta"), g=get("g"), mu=values.count("mu") ? get("mu") : 0;
+        require(theta>0 && theta<90 && g>0 && mu>=0);
+        const double angle=theta*std::acos(-1.0)/180;
+        double ratio=std::sin(angle)-mu*std::cos(angle);
+        if (std::abs(ratio)<1e-15) ratio=0;
+        double accel=g*ratio;
+        return {"incline",string(mu ? "物体正在下滑，沿斜面向下为正，a=g(sinθ−μcosθ)=" :
+                                     "光滑斜面，沿斜面向下的加速度 a=g sinθ=")+fmt(accel)+" m/s²"};
+    }
+    if (gravity || (values.count("m") && values.count("g"))) {
+        require(values.size()==2 && get("m")>0 && get("g")>0 && accepts("G"));
+        return {"gravity","重力方向竖直向下，大小 G=mg="+fmt(get("m")*get("g"))+" N"};
+    }
     if (circuit) {
         bool voltage=values.count("U");
         require(values.size()==(voltage ? 3u : 2u) &&
@@ -300,16 +448,29 @@ Solution solve(const string &mode, const string &input) {
         replaceAll(s,"（","("); replaceAll(s,"）",")");
         replaceAll(s,"−","-"); replaceAll(s,"×","*"); replaceAll(s,"÷","/");
         replaceAll(s,"²","^2"); replaceAll(s,"＋","+"); replaceAll(s,"？","?");
+        replaceAll(s,"³","^3"); replaceAll(s,"；",";");
         replaceAll(s," ",""); replaceAll(s,"\t","");
         if (mode=="math" || mode=="general") {
             strip(s,"解方程"); strip(s,"计算");
             strip(s,":");
+            if (s.find("求导")==0) return derivative(s);
+            if (s.find("点积")==0 || s.find("数量积")==0 || s.find("向量")==0 ||
+                s.find("·")!=string::npos) return dotProduct(s);
+            if (s.find(';')!=string::npos) return linearSystem(s);
             if (s.find("等差")==0 || s.find("等比")==0) return sequence(s);
             replaceAll(s,"π","pi"); replaceAll(s,"°","deg"); replaceAll(s,"度","deg");
             return Parser(s).parse();
         }
         if (mode=="physics") return physics(s);
         if (mode=="chemistry") {
+            if (s.find("物质的量")==0 || s.find("m=")==0 || s.find("M=")==0 || s.find("n=")==0) {
+                strip(s,"物质的量"); strip(s,":");
+                string requested;
+                auto params=parameters(s,requested);
+                require((requested.empty() || requested=="n") && params.size()==2 &&
+                        params.count("m") && params.count("M") && params.at("m")>=0 && params.at("M")>0);
+                return {"moles","质量用 g，摩尔质量用 g/mol，n=m/M="+fmt(params.at("m")/params.at("M"))+" mol"};
+            }
             if (s.find("摩尔质量")==0) {
                 strip(s,"摩尔质量"); strip(s,":");
                 return molarMass(s);

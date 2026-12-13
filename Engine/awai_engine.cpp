@@ -1,6 +1,8 @@
 #include "awai_engine.h"
 #include "llama.h"
+#include "gguf.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -11,6 +13,11 @@
 #include <vector>
 #ifdef __APPLE__
 #include <os/proc.h>
+#endif
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace {
@@ -57,6 +64,7 @@ struct awai_engine {
     llama_context *ctx = nullptr;
     llama_batch_ext *batch = nullptr;
     llama_sampler *sampler = nullptr;
+    llama_adapter_lora *adapter = nullptr;
     const llama_vocab *vocab = nullptr;
     std::vector<llama_token> tokens;
     std::string answer;
@@ -68,7 +76,26 @@ struct awai_engine {
         if (sampler) llama_sampler_free(sampler);
         if (batch) llama_batch_ext_free(batch);
         if (ctx) llama_free(ctx);
+        if (adapter) llama_adapter_lora_free(adapter);
         if (model) llama_model_free(model);
+    }
+
+    void detach() {
+        llama_synchronize(ctx);
+        if (adapter) {
+            require(llama_set_adapters_lora(ctx, nullptr, 0, nullptr) == 0, "卸载 LoRA 失败。");
+            llama_adapter_lora_free(adapter);
+            adapter = nullptr;
+        }
+        llama_memory_clear(llama_get_memory(ctx), true);
+        if (sampler) llama_sampler_free(sampler);
+        sampler = nullptr;
+        llama_batch_ext_clear(batch);
+        tokens.clear();
+        answer.clear();
+        const auto threads = m.threads;
+        m = {};
+        m.threads = threads;
     }
 
     bool room() {
@@ -235,6 +262,69 @@ awai_engine *awai_open(const char *path, int32_t capacity, int32_t kv, int32_t t
 } catch (const std::exception &ex) { setError(ex.what()); return nullptr; }
 
 void awai_close(awai_engine *e) { delete e; }
+bool awai_has_lora(const awai_engine *e) { return e && e->adapter; }
+
+bool awai_set_lora(awai_engine *e, int32_t fd, float scale) try {
+    require(e, "引擎未加载。");
+    e->detach();
+    if (fd < 0) return true;
+    require(std::isfinite(scale) && scale != 0.0f, "LoRA 比例无效。");
+    // The descriptor was already hashed by the caller. Duplicating it avoids
+    // reopening a potentially replaced path between verification and use.
+#ifdef _WIN32
+    const auto copy = _dup(fd);
+    FILE *raw = copy >= 0 ? _fdopen(copy, "rb") : nullptr;
+    if (!raw && copy >= 0) _close(copy);
+#else
+    const auto copy = dup(fd);
+    FILE *raw = copy >= 0 ? fdopen(copy, "rb") : nullptr;
+    if (!raw && copy >= 0) close(copy);
+#endif
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(raw, &std::fclose);
+    require(file && std::fseek(raw, 0, SEEK_END) == 0, "无法打开 LoRA 文件。");
+    const auto bytes = std::ftell(raw);
+    require(bytes >= 24 && uint64_t(bytes) <= 128 * MiB, "LoRA 文件大小无效。");
+    require(awai_available() >= 72 * MiB + 2 * uint64_t(bytes), "加载 LoRA 的内存余量不足。");
+    std::rewind(raw);
+    {
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
+            gguf_init_from_file_ptr(raw, {true, nullptr}), &gguf_free);
+        auto *info = metadata.get();
+        require(info && gguf_get_n_tensors(info) >= 2, "适配器缺少 GGUF 张量。");
+        auto isString = [info](const char *key, const char *expected) {
+            const auto i = gguf_find_key(info, key);
+            return i >= 0 && gguf_get_kv_type(info, i) == GGUF_TYPE_STRING &&
+                   std::strcmp(gguf_get_val_str(info, i), expected) == 0;
+        };
+        char arch[128]{};
+        require(llama_model_meta_val_str(e->model, "general.architecture", arch, sizeof arch) > 0 &&
+                isString("general.type", "adapter") && isString("adapter.type", "lora") &&
+                isString("general.architecture", arch), "适配器类型或架构不匹配。");
+        const auto alpha = gguf_find_key(info, "adapter.lora.alpha");
+        require(alpha < 0 || (gguf_get_kv_type(info, alpha) == GGUF_TYPE_FLOAT32 &&
+                std::isfinite(gguf_get_val_f32(info, alpha))), "LoRA alpha 无效。");
+        bool hasPair = false;
+        for (int64_t i = 0; i < gguf_get_n_tensors(info); ++i) {
+            const std::string name = gguf_get_tensor_name(info, i);
+            if (name.size() > 7 && name.compare(name.size()-7, 7, ".lora_a") == 0) hasPair = true;
+        }
+        require(hasPair, "未找到 LoRA 权重对。");
+    }
+    std::rewind(raw);
+    e->adapter = llama_adapter_lora_init_from_file_ptr(e->model, raw);
+    require(e->adapter, "LoRA 载入失败。");
+    require(!llama_adapter_get_alora_n_invocation_tokens(e->adapter), "不支持 aLoRA。");
+    require(llama_set_adapters_lora(e->ctx, &e->adapter, 1, &scale) == 0, "LoRA 绑定失败。");
+    checkMemory();
+    return true;
+} catch (const std::exception &ex) {
+    setError(ex.what());
+    if (e && e->adapter) {
+        try { e->detach(); } catch (...) {}
+    }
+    return false;
+}
+
 bool awai_start(awai_engine *e, const char *prompt, int32_t maxOut, int32_t sampling,
                 bool reuse, const int32_t *resume, int32_t count) try {
     require(e, "引擎未加载。");

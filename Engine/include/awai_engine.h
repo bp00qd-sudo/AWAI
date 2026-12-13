@@ -18,6 +18,10 @@ typedef struct {
 // kv: 0 = F16, 1 = F16+FA, 2 = Q8_0+FA.
 awai_engine * awai_open(const char * path, int32_t capacity, int32_t kv, int32_t threads);
 void awai_close(awai_engine * engine);
+// Read a verified GGUF LoRA from an open seekable descriptor. Ownership stays
+// with the caller. A negative descriptor detaches all adapters and clears KV.
+bool awai_set_lora(awai_engine * engine, int32_t fd, float scale);
+bool awai_has_lora(const awai_engine * engine);
 const char * awai_error(void);
 const char * awai_load_log(void);
 uint64_t awai_available(void);

@@ -55,3 +55,18 @@ python -m unittest discover -s models -v
 ```
 
 命令更新 `models/manifest.json`，不复制或上传权重。可选家族为 `qwen25`、`qwen3`、`qwen35`、`mnn`。注册只检验 GGUF 文件头、大小、摘要及命名，实际可加载性须用相同版本引擎验证。将更新后的清单纳入重新构建的 engine IPA，安装后再导入原文件并复跑真机测试。
+
+## 可选学科 LoRA
+
+「学科 LoRA」默认关闭。项目不附带已经训练好的学科适配器。使用前要准备与所选基础模型同源且分词器、架构兼容的标准 LoRA GGUF，当前不支持 aLoRA 或原始 safetensors。可以在电脑或 Colab 用固定版本 llama.cpp 的 `convert_lora_to_gguf.py` 转换 PEFT 目录。以下示例使用 Qwen2.5 0.5B，路径替换成自己的已训练目录和匹配的原始基座目录。
+
+```powershell
+python llama.cpp/convert_lora_to_gguf.py --base local-qwen25 --outfile build/models/math-v1.gguf --outtype f16 my-math-peft
+python models/adapters.py --adapter qwen25 math build/models/math-v1.gguf 1.0
+```
+
+1. 第二条命令生成 `build/models/adapters.json`。可重复指定 `--adapter`，每一项依次为清单中的基础模型 ID、学科（`math`、`physics`、`chemistry`、`biology`）、适配器文件名和非零缩放系数。每个基础模型和学科只选一个文件。更新时保存旧清单后使用 `--output build/v2/adapters.json` 输出完整新清单。
+2. 用 iPhone 传输基础模型、适配器 GGUF，最后传输 `adapters.json`。原有 IPA 已内置相应基础模型的清单项时无需重新编译。适配器最多 128 MiB，表端还要求加载前可用内存至少为 72 MiB 加两倍文件大小。
+3. 在「离线问答」选定科目和模型，打开「学科 LoRA」。手表从 `Application Support/Resources/adapters.json` 匹配 `base_sha256` 和 `subject`，从 `Application Support/Models/` 取出 `filename`，流式核对 `sha256` 后按 `scale` 加载。清单是 UTF-8 JSON 数组，最多 64 KiB。文件或配置不匹配时，新题使用基础模型并提示。
+4. 切换学科时会解绑并清理缓存。通用模式、受约束工具提取和 40 题性能测试固定使用基础模型。续答会复验原适配器身份与缩放系数。原文件缺失或已变更时，可恢复原文件继续，或选「用基础模型重答」从原问题重新开始。
+5. `Engine/test_pipeline.py` 为 MNN 临时生成一对秩为 1 的合成张量，测试加载、生成、解绑及恢复基础模型。该检查仅验证运行路径。分别在开发集和真表上评估学科效果、内存与切换耗时。

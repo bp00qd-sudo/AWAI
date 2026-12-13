@@ -3,6 +3,7 @@ import argparse
 import ctypes as c
 from pathlib import Path
 import re
+import struct
 import sys
 import tempfile
 
@@ -14,6 +15,19 @@ from host import B, I, P, S, Engine, bind  # noqa: E402
 def check(ok, problem):
     if not ok:
         raise RuntimeError(problem)
+
+
+def rank_one_fixture():
+    """Synthetic MNN Q projection delta to test binding. No training data."""
+    def string(value):
+        return struct.pack("<Q", len(value)) + value.encode()
+    data = b"GGUF" + struct.pack("<IQQ", 3, 2, 4)
+    for key, val in (("general.architecture", "qwen3"), ("general.type", "adapter"), ("adapter.type", "lora")):
+        data += string(key) + struct.pack("<I", 8) + string(val)
+    data += string("adapter.lora.alpha") + struct.pack("<If", 6, 1.0)
+    for side, x, y, off in (("a", 896, 1, 0), ("b", 1, 896, 896 * 4)):
+        data += string("blk.0.attn_q.weight.lora_" + side) + struct.pack("<IQQIQ", 2, x, y, 0, off)
+    return data + bytes(-len(data) % 32) + struct.pack("<f", 0.001) * (896 * 2)
 
 
 def main():
@@ -28,6 +42,8 @@ def main():
     save = bind(engine.lib, "awai_save", B, P, S)
     restore = bind(engine.lib, "awai_restore", B, P, S)
     grammar = bind(engine.lib, "awai_tool_grammar", B, P, S)
+    attach = bind(engine.lib, "awai_set_lora", B, P, I, c.c_float)
+    active = bind(engine.lib, "awai_has_lora", B, P)
 
     def begin(text, warm=False, resume=()):
         prompt = ("<|im_start|>system\n请按要求简短回答。<|im_end|>\n"
@@ -90,6 +106,27 @@ def main():
         run()
         check(bool(engine.answer(ctx)), "No free-form reply after using a grammar")
         print("Free-form generation restored")
+        check(not active(ctx), "Unexpected adapter on the baseline")
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder) / "rank1.gguf"
+            fixture.write_bytes(rank_one_fixture())
+            with fixture.open("rb") as f:
+                f.seek(0, 2)  # same descriptor position as a completed SHA-256 pass
+                check(attach(ctx, f.fileno(), 0.75), engine.error())
+            check(active(ctx), "LoRA not attached")
+            begin(question, warm=True)
+            check(engine.stats(ctx).cached == 0, "Previous cache used after adapter load")
+            run(3)
+            check(bool(ids()), "LoRA generation failed")
+            check(attach(ctx, -1, 0) and not active(ctx), "LoRA not detached")
+            begin(question, warm=True)
+            check(engine.stats(ctx).cached == 0, "Adapted cache used by the base model")
+            run(12)
+            check(ids() == baseline, "Base model changed after detach")
+            with fixture.open("rb") as f:
+                check(not attach(ctx, f.fileno(), 0), "Zero LoRA scale accepted")
+            check(not active(ctx), "Failed activation left an adapter attached")
+            print("Synthetic LoRA loaded, generated, detached and restored baseline tokens")
     finally:
         engine.close(ctx)
 

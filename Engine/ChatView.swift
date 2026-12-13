@@ -60,6 +60,33 @@ private func resource<T: Decodable>(_ name: String) throws -> T {
 
 private struct Turn {
     let question, answer: String
+    let modelSHA: String
+    let adapter: AdapterSpec?
+}
+
+private struct AdapterSpec: Codable, Equatable {
+    let base_sha256, filename, sha256: String
+    let subject: Subject
+    let scale: Float
+    var url: URL { URL.applicationSupportDirectory.appendingPathComponent("Models").appendingPathComponent(filename) }
+
+    static func match(_ model:LocalModel, _ subject:Subject) throws -> Self {
+        let path = URL.applicationSupportDirectory.appendingPathComponent("Resources/adapters.json")
+        guard subject != .general, let size = try? TransferSpec.byteCount(path), size <= 65536,
+              let data = try? Data(contentsOf:path),
+              let catalog = try? JSONDecoder().decode([Self].self, from:data) else {
+            throw TransferIssue("未导入有效的 adapters.json")
+        }
+        let matches = catalog.filter { $0.subject == subject && $0.base_sha256 == model.sha256 }
+        guard matches.count == 1, let entry = matches.first,
+              TransferSpec.safeName(entry.filename), entry.filename.lowercased().hasSuffix(".gguf"),
+              entry.filename.lowercased() != model.filename.lowercased(),
+              TransferSpec.validDigest(entry.sha256), entry.sha256 != entry.base_sha256,
+              entry.scale.isFinite, entry.scale != 0 else {
+            throw TransferIssue("当前模型与科目没有唯一匹配的 LoRA")
+        }
+        return entry
+    }
 }
 
 private struct LocalModel: Decodable, Identifiable {
@@ -109,15 +136,17 @@ private struct BenchQuestion: Decodable {
 
 private struct Request: Codable {
     let subject: Subject
-    let question, prompt, sha: String
+    let question, sha: String
+    var prompt: String
     let context, sampling, kv, threads, limit: Int32
+    var adapter: AdapterSpec?
     var tokens: [Int32] = []
     var answer = ""
     var binaryDigest: String?
     var build = (Bundle.main.object(forInfoDictionaryKey:"AWAIRevision") as? String ?? "local")
     var snapshotThreads: Int32?
     var snapshotVersion: String?
-    static let snapshotABI = "bbad387c-aw1"
+    static let snapshotABI = "bbad387c-aw2"
     private static func journal(_ subject: Subject) -> URL {
         URL.applicationSupportDirectory.appendingPathComponent("chat-\(subject.rawValue).json")
     }
@@ -177,7 +206,12 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         worker.async { self.previous[subject] = nil }
     }
     func clearDisplay() {
-        if !busy { output = ""; status = "" }
+        guard !busy else { return }
+        output = ""
+        status = ""
+        worker.async {
+            if let ptr = self.engine, !awai_set_lora(ptr,-1,0) { self.release() }
+        }
     }
     func unload() {
         stop()
@@ -228,6 +262,21 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         return ptr
     }
 
+    private func bind(_ entry: AdapterSpec, on ptr: OpaquePointer) throws {
+        let f = try FileHandle(forReadingFrom:entry.url)
+        defer { try? f.close() }
+        let bytes = try f.seekToEnd()
+        guard bytes >= 24 && bytes <= 128 * 1024 * 1024 else { throw TransferIssue("LoRA 文件大小无效") }
+        try f.seek(toOffset:0)
+        var h = SHA256()
+        try TransferSpec.stream(f, bytes:Int(bytes)) { data in
+            guard !self.shouldPause && self.thermal != .critical else { throw TransferIssue("LoRA 载入已暂停") }
+            h.update(data:data)
+        }
+        guard TransferSpec.hex(h.finalize()) == entry.sha256 else { throw TransferIssue("LoRA 校验失败") }
+        guard awai_set_lora(ptr, f.fileDescriptor, entry.scale) else { throw error }
+    }
+
     private func saveSnapshot(_ ptr: OpaquePointer, _ r: inout Request) throws {
         let temp = URL.applicationSupportDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
@@ -244,10 +293,44 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
     }
 
     private func run(_ model: LocalModel, _ request: Request, bench: BenchQuestion? = nil,
-                     warm: Bool = false, start: Double) throws -> (result:String, details:[String:Any]) {
+                     warm: Bool = false, start: Double, useLoRA:Bool = false, resuming:Bool = false,
+                     knowledge:Bool = false) throws -> (result:String, details:[String:Any]) {
         var r = request
-        let ptr = try load(model,r)
+        var ptr = try load(model,r)
         let isTest = bench != nil
+        var adapterStatus = ""
+        if awai_has_lora(ptr) && !awai_set_lora(ptr,-1,0) { throw error }
+        if !isTest && r.subject != .general && (resuming ? r.adapter != nil : useLoRA) {
+            do {
+                let entry = try AdapterSpec.match(model,r.subject)
+                if resuming && entry != r.adapter { throw TransferIssue("LoRA 与上次记录不一致") }
+                try bind(entry,on:ptr)
+                r.adapter = entry
+                adapterStatus = " · LoRA"
+            } catch {
+                if awai_has_lora(ptr) {
+                    release()
+                    ptr = try load(model,r)
+                }
+                log.write(item:"lora",status:"event",details:[
+                    "subject":r.subject.rawValue, "error":error.localizedDescription, "resuming":resuming
+                ])
+                if resuming {
+                    throw TransferIssue("原 LoRA 不可用。请重新导入，或改用基础模型重答。")
+                }
+                r.adapter = nil
+                adapterStatus = " · LoRA 不可用，已用基础模型"
+            }
+        }
+        guard !resuming || (r.adapter != nil) == awai_has_lora(ptr) else {
+            throw TransferIssue("已暂停题目的适配器不匹配。")
+        }
+        if !isTest && !resuming {
+            var turn = previous[r.subject]
+            if turn?.modelSHA != r.sha || turn?.adapter != r.adapter { turn = nil }
+            r.prompt = model.format(r.question,subject:r.subject,deep:r.sampling != 0,previous:turn,knowledge:knowledge)
+        }
+        guard !shouldPause && thermal != .critical else { throw TransferIssue("已暂停") }
         let result = r.tokens.withUnsafeBufferPointer { ids in
             awai_start(ptr, r.prompt, r.limit, r.sampling, warm, ids.baseAddress, Int32(ids.count))
         }
@@ -296,7 +379,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             else { outcome = "timeout" }
         }
         let complete = code == 1 && !stats.thinking && !r.answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
-        publish(complete ? "已完成" : (code == 0 ? "已暂停" : "未获得完整回答"), answer:r.answer)
+        publish((complete ? "已完成" : (code == 0 ? "已暂停" : "未获得完整回答")) + adapterStatus, answer:r.answer)
         let seconds = now - start
         var details: [String:Any] = [
             "seconds":seconds, "complete":complete, "outcome":outcome, "model_sha256":model.sha256,
@@ -307,6 +390,10 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             "available_min":stats.available_min, "stats":Lab.stats(),
             "prefill_ms":stats.prefill_ms, "eval_ms":stats.eval_ms
         ]
+        if let adapter = r.adapter {
+            details["lora_sha256"] = adapter.sha256
+            details["lora_scale"] = adapter.scale
+        }
         if let bench {
             details["short"] = bench.short
             details["length_ok"] = lengthOK
@@ -319,7 +406,8 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         } else {
             r.clear()
             if complete {
-                previous[r.subject] = Turn(question:String(r.question.prefix(90)), answer:String(r.answer.prefix(90)))
+                previous[r.subject] = Turn(question:String(r.question.prefix(90)), answer:String(r.answer.prefix(90)),
+                                           modelSHA:r.sha, adapter:r.adapter)
             }
         }
         return (outcome, details)
@@ -349,20 +437,19 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         }
     }
     func ask(_ question:String, subject:Subject, model:LocalModel, deep:Bool, knowledge:Bool,
-             context:Int32, kv:Int32, threads:Int32, resume:Request? = nil, end:Bool = false) {
+             context:Int32, kv:Int32, threads:Int32, resume:Request? = nil, end:Bool = false,
+             useLoRA:Bool = false) {
         let start = now
         launch {
             self.lock.withLock { self.finish = end }
             let sampling = deep ? model.sampling : 0
-            let prompt = model.format(question, subject:subject, deep:deep,
-                                      previous:self.previous[subject], knowledge:knowledge)
-            let r = resume ?? Request(subject:subject, question:question, prompt:prompt,
-                sha:model.sha256, context:context, sampling:sampling, kv:kv, threads:threads,
+            let r = resume ?? Request(subject:subject, question:question, sha:model.sha256,
+                prompt:"", context:context, sampling:sampling, kv:kv, threads:threads,
                 limit:sampling > 0 ? 0 : 96)
             let item = "chat-" + UUID().uuidString
             self.log.write(item:item,status:"started")
             do {
-                let reply = try self.run(model,r,start:start)
+                let reply = try self.run(model,r,start:start,useLoRA:useLoRA,resuming:resume != nil,knowledge:knowledge)
                 self.log.write(item:item, status:"completed", details:reply.details)
             } catch {
                 self.log.write(item:item,status:"failed",details:["error":error.localizedDescription])
@@ -378,9 +465,10 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             self.log.write(item:item,status:"started",details:["subject":subject.rawValue])
             do {
                 let prompt = model.format(subject.toolPrompt(question),subject:subject,deep:false,benchmark:true)
-                let r = Request(subject:subject,question:question,prompt:prompt,sha:model.sha256,
+                let r = Request(subject:subject,question:question,sha:model.sha256,prompt:prompt,
                                 context:context,sampling:0,kv:kv,threads:threads,limit:64)
                 let ptr = try self.load(model,r)
+                if awai_has_lora(ptr) && !awai_set_lora(ptr,-1,0) { throw self.error }
                 guard awai_start(ptr,prompt,64,0,false,nil,0),
                       awai_tool_grammar(ptr,subject.rawValue) else { throw self.error }
                 let start = self.now
@@ -416,7 +504,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
                 if self.shouldPause || self.thermal == .critical { throw TransferIssue("基准已中断，请另开实验") }
                 let start = self.now
                 let prompt = model.format(q.text, subject:q.subject, deep:false, benchmark:true)
-                let r = Request(subject:q.subject, question:q.text, prompt:prompt, sha:model.sha256,
+                let r = Request(subject:q.subject, question:q.text, sha:model.sha256, prompt:prompt,
                     context:context, sampling:0, kv:kv, threads:threads, limit:q.short ? 96 : 160)
                 self.log.write(item:q.id,status:"started",details:["short":q.short])
                 do {
@@ -443,6 +531,9 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
 }
 
 struct ChatView: View {
+    private let draft: QuestionDocument?
+    @State private var importedDraft = false
+    init(draft: QuestionDocument? = nil) { self.draft = draft }
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var chat = ChatRunner.shared
     @AppStorage("chatSubject") private var subject: Subject = .math
@@ -451,6 +542,7 @@ struct ChatView: View {
     @AppStorage("chatModel") private var modelID = "qwen25"
     @State private var deep = false
     @State private var knowledge = true
+    @AppStorage("subjectLoRA") private var useLoRA = false
     @State private var capacity = 1024
     @State private var threads = 2
     @State private var kv = 0
@@ -462,7 +554,7 @@ struct ChatView: View {
     private func submit() {
         guard let model else { return }
         chat.ask(question, subject:subject, model:model, deep:deep, knowledge:knowledge,
-                 context:context, kv:Int32(kv), threads:Int32(threads))
+                 context:context, kv:Int32(kv), threads:Int32(threads), useLoRA:useLoRA)
     }
     private func refresh() {
         do {
@@ -475,12 +567,17 @@ struct ChatView: View {
     var body: some View {
         List {
             if !chat.busy {
-                Picker("模式",selection:$subject) {
+                Picker("模式",selection:Binding(get:{ subject },set:{ value in
+                    if value != subject {
+                        chat.clearDisplay()
+                        question = ""
+                        subject = value
+                    }
+                })) {
                     ForEach(Subject.allCases,id:\.self) { s in
                         Text(s.label + (chat.saved[s] == nil ? "" : " · 暂停")).tag(s)
                     }
                 }
-                .onChange(of:subject) { _,_ in chat.clearDisplay(); question = "" }
             }
             if !chat.status.isEmpty {
                 Text(chat.status).font(.caption2).foregroundStyle(.mint)
@@ -507,8 +604,16 @@ struct ChatView: View {
                                              knowledge:false,context:saved.context,kv:saved.kv,threads:saved.threads,resume:saved,end:true)
                                 }
                             }
+                            if saved.adapter != nil {
+                                Text("本题包含学科 LoRA").font(.caption2)
+                                Button("用基础模型重答") {
+                                    modelID = matching.id
+                                    chat.ask(saved.question,subject:saved.subject,model:matching,deep:saved.sampling > 0,
+                                             knowledge:knowledge,context:saved.context,kv:saved.kv,threads:saved.threads)
+                                }
+                            }
                         } else { Text("请重新导入原模型") }
-                        Button("放弃本题",role:.destructive) { chat.forget(subject); question = "" }
+                        Button("放弃本题",role:.destructive) { chat.forget(subject) }
                     }
                 } else if let model {
                     editor(model)
@@ -521,7 +626,15 @@ struct ChatView: View {
             }
         }
         .navigationTitle("离线问答")
-        .onAppear { refresh() }
+        .onAppear {
+            refresh()
+            if !importedDraft, let draft {
+                importedDraft = true
+                chat.clearDisplay()
+                subject = Subject(rawValue:draft.mode) ?? .general
+                question = draft.question
+            }
+        }
         .onDisappear { chat.unload() }
         .onChange(of:phase) { _, new in if new != .active { chat.stop() } }
         .confirmationDialog("新建一轮 40 题测试，现有日志请先导出。",isPresented:$confirmTest) {
@@ -563,7 +676,11 @@ struct ChatView: View {
                 kv = 0
                 chat.clearDisplay()
             }
-            if subject != .general { Toggle("知识补充",isOn:$knowledge) }
+            if subject != .general {
+                Toggle("知识补充",isOn:$knowledge)
+                Toggle("学科 LoRA",isOn:$useLoRA)
+                    .onChange(of:useLoRA) { _,_ in chat.clearDisplay() }
+            }
             Picker("上下文",selection:$capacity) {
                 Text("512").tag(512)
                 Text("1024").tag(1024)

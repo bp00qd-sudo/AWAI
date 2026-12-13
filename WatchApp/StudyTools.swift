@@ -20,6 +20,9 @@ struct StudyTools: View {
             Picker("模式", selection:$index) {
                 ForEach(0..<5,id:\.self) { n in Text(subjects[n]).tag(n) }
             }.onChange(of:index) { _, _ in prompt=""; answer="" }
+            if index < 4 {
+                NavigationLink("录入题图") { FigureList(mode:modes[index]) }
+            }
             if index == 1 {
                 NavigationLink("直流电路") { CircuitForm() }
                 NavigationLink("水平受力") { ForceForm() }
