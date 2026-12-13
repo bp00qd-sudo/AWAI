@@ -265,8 +265,8 @@ struct ProbeView: View {
         sending=true
         defer { sending=false }
         do {
-            for file in try log.export() { WatchTransfer.shared.sendExport(file) }
-            info="已封存，连接手机后核对接收结果"
+            for file in try log.export() { try WatchTransfer.shared.sendExport(file) }
+            info="已排队，请在手机核对两个文件"
         } catch { info=error.localizedDescription }
     }
 }

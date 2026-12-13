@@ -108,10 +108,9 @@ final class WatchTransfer: NSObject, ObservableObject, WCSessionDelegate, URLSes
             self.show("已清除未完成的局域网下载")
         }
     }
-    func sendExport(_ url: URL) {
+    func sendExport(_ url: URL) throws {
         guard WCSession.isSupported(), WCSession.default.activationState == .activated else {
-            show("请在手表连接激活后重试导出")
-            return
+            throw TransferIssue("已封存，连接手机后请重新点导出")
         }
         WCSession.default.transferFile(url, metadata: ["type":"export","name":url.lastPathComponent])
         show("已排队导出 \(url.lastPathComponent)")
