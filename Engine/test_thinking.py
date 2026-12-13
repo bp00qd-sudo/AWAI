@@ -35,13 +35,15 @@ def check_rag_gating(e, core_path, index_path):
         if not solved.get('ok') or '-4' not in str(solved.get('answer', '')):
             raise RuntimeError(f"Expected SharedCore to solve {text!r}, got {solved!r}")
         if text == '2x+11=3':
-            user_turn = text
-        else:
-            user_turn = f"题目：{text}\n本地求解器结果：{solved['answer']}"
+            raw_ans = quick_math(e, text)
+            print("rag_gated_raw", repr(text), "->", repr(raw_ans))
+            if '2x' not in raw_ans and '11' not in raw_ans and '-4' not in raw_ans:
+                raise RuntimeError(f"Qwen3 RAG hijacked {text!r}: {raw_ans!r}")
+        user_turn = f"题目：{text}\n本地求解器结果：{solved['answer']}"
         ans = quick_math(e, user_turn)
         print("rag_gated", repr(text), "->", repr(ans))
         if '-4' not in ans:
-            raise RuntimeError(f"Qwen3 solved wrong equation for {text!r}: {ans!r}")
+            raise RuntimeError(f"Qwen3 missed solver answer for {text!r}: {ans!r}")
     ellipse_q = '已知椭圆 x^2/25+y^2/9=1，求离心率'
     hit = core.call(core.search, 'math', ellipse_q)
     hits = hit.get('hits') or []

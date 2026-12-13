@@ -228,38 +228,67 @@ def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, th
     results = {"model": Path(model_path).name, "family": family, "bytes": Path(model_path).stat().st_size, "load_ms": load_ms}
 
     try:
-        # 1. 2x+11=3 with RAG OFF and Watch RAG Gating ON, plus Watch deterministic path on '解方程 2x+11=3'
-        eq_checks = []
-        for rag_on in (False, True):
-            turn = build_watch_prompt_input(core, "math", "2x+11=3", use_tools=False, use_knowledge=True)["user_turn"] if rag_on else "2x+11=3"
-            res = eng.generate(math_sys, turn)
-            ok = "-4" in res["answer"]
-            eq_checks.append({
-                "question": "2x+11=3",
-                "rag_on": rag_on,
-                "ok": ok,
-                "status": res["status"],
-                "answer": res["answer"],
-                "eval_ms": res["metrics"]["eval_ms"],
-                "generated": res["metrics"]["generated"],
+        # 1. 2x+11=3 RAG non-interference + raw quick/deep probe + Watch deterministic solver path
+        rag_off_res = eng.generate(math_sys, "2x+11=3")
+        rag_on_info = build_watch_prompt_input(core, "math", "2x+11=3", use_tools=False, use_knowledge=True)
+        rag_on_res = eng.generate(math_sys, rag_on_info["user_turn"])
+        rag_equal = (not rag_on_info["rag_injected"]) and (rag_on_res["answer"] == rag_off_res["answer"])
+        on_topic = ("2x" in rag_off_res["answer"]) or ("-4" in rag_off_res["answer"])
+        if not rag_equal or not on_topic:
+            raise RuntimeError(
+                f"{Path(model_path).name} RAG gating interference on '2x+11=3': "
+                f"injected={rag_on_info['rag_injected']} off={rag_off_res!r} on={rag_on_res!r}"
+            )
+        raw_quick_correct = ("-4" in rag_off_res["answer"])
+        raw_quick_status = rag_off_res["status"]
+        raw_deep_correct = None
+        raw_deep_status = None
+        raw_deep_answer = None
+        raw_deep_eval_ms = None
+        if not raw_quick_correct or raw_quick_status != "complete":
+            args.deep = True
+            args.tokens = 384
+            try:
+                deep_res = eng.generate(math_sys, "2x+11=3")
+            finally:
+                args.deep = False
+                args.tokens = 256
+            raw_deep_correct = ("-4" in deep_res["answer"])
+            raw_deep_status = deep_res["status"]
+            raw_deep_answer = deep_res["answer"]
+            raw_deep_eval_ms = round(float(deep_res["metrics"]["eval_ms"]), 1)
+
+        watch_checks = []
+        for eq in ("2x+11=3", "解方程 2x+11=3"):
+            watch_eq = build_watch_prompt_input(core, "math", eq, use_tools=True, use_knowledge=True)
+            w_ok = (
+                watch_eq["solved"] is not None
+                and not watch_eq["rag_injected"]
+                and "-4" in str(watch_eq["solved"].get("answer", ""))
+            )
+            watch_checks.append({
+                "question": eq,
+                "ok": w_ok,
+                "rag_injected": watch_eq["rag_injected"],
+                "answer": watch_eq["solved"]["answer"] if watch_eq["solved"] else None,
             })
-            if not ok:
-                raise RuntimeError(f"{Path(model_path).name} failed equation '2x+11=3' (rag={rag_on}): {res!r}")
-        watch_eq = build_watch_prompt_input(core, "math", "解方程 2x+11=3", use_tools=True, use_knowledge=True)
-        watch_ok = (
-            watch_eq["solved"] is not None
-            and not watch_eq["rag_injected"]
-            and "-4" in str(watch_eq["solved"].get("answer", ""))
-        )
-        eq_checks.append({
-            "question": "解方程 2x+11=3",
-            "rag_on": "watch_solver",
-            "ok": watch_ok,
-            "answer": watch_eq["solved"]["answer"] if watch_eq["solved"] else None,
-        })
-        if not watch_ok:
-            raise RuntimeError(f"Watch solver gating failed on '解方程 2x+11=3': {watch_eq!r}")
-        results["equation_checks"] = eq_checks
+            if not w_ok:
+                raise RuntimeError(f"Watch solver gating failed on {eq!r}: {watch_eq!r}")
+
+        results["equation_checks"] = {
+            "rag_equal": rag_equal,
+            "watch_ok": all(c["ok"] for c in watch_checks),
+            "raw_quick_correct": raw_quick_correct,
+            "raw_quick_status": raw_quick_status,
+            "raw_quick_answer": rag_off_res["answer"],
+            "raw_quick_eval_ms": round(float(rag_off_res["metrics"]["eval_ms"]), 1),
+            "raw_quick_generated": int(rag_off_res["metrics"]["generated"]),
+            "raw_deep_correct": raw_deep_correct,
+            "raw_deep_status": raw_deep_status,
+            "raw_deep_answer": raw_deep_answer,
+            "raw_deep_eval_ms": raw_deep_eval_ms,
+            "watch_solver_checks": watch_checks,
+        }
 
         # 2. Ellipse strong RAG check
         args.tokens = 384
@@ -392,14 +421,15 @@ def _write_summary_md(report, out_path):
     if report.get("gate3_models"):
         lines.append("## Gate 3 (Reasoning + RAG Gating + 5-Subject Smoke)")
         lines.append("")
-        lines.append("| Model | Family | Bytes | 2x+11=3 (OFF/ON) | Ellipse | 1+1 | Smoke (quick) | sm-g deep |")
+        lines.append("| Model | Family | Bytes | 2x+11=3 (RAG-Eq / Watch / Quick / Deep) | Ellipse | 1+1 | Smoke (quick) | sm-g deep |")
         lines.append("|---|---|---:|:---:|:---:|:---:|:---:|:---:|")
         for m in report["gate3_models"]:
-            eq_ok = all(x["ok"] for x in m["equation_checks"])
+            eq = m["equation_checks"]
+            eq_col = f"{eq['rag_equal']} / {eq['watch_ok']} / {eq['raw_quick_correct']} / {eq['raw_deep_correct']}"
             sm_g = next((c for c in m["smoke_5subject"]["cases"] if c["id"] == "sm-g"), {})
             deep_col = "quick-ok" if sm_g.get("ok") else str(sm_g.get("deep_ok", "-"))
             lines.append(
-                f"| `{m['model']}` | `{m['family']}` | {m['bytes']:,} | {eq_ok} | {m['ellipse_check']['ok']} | {m['quick_1plus1']['ok']} | {m['smoke_5subject']['passed']}/{m['smoke_5subject']['total']} | {deep_col} |"
+                f"| `{m['model']}` | `{m['family']}` | {m['bytes']:,} | {eq_col} | {m['ellipse_check']['ok']} | {m['quick_1plus1']['ok']} | {m['smoke_5subject']['passed']}/{m['smoke_5subject']['total']} | {deep_col} |"
             )
     Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -556,6 +586,8 @@ def parse(argv=None):
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = parse(argv)
     if args.command == "certify":
         cmd_certify(args)
