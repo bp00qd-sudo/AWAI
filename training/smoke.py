@@ -139,7 +139,7 @@ def main():
     p.add_argument("--bundle", type=Path)
     p.add_argument("--out", type=Path)
     p.add_argument("--revision")
-    p.add_argument("--length", type=int, default=512)
+    p.add_argument("--length", type=int, default=2048)
     a = p.parse_args()
     if a.check:
         inspect_env()

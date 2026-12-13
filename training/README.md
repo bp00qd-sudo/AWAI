@@ -42,10 +42,10 @@ python -m pip check
 
 ```bash
 REV=$(python -c 'from huggingface_hub import model_info; print(model_info("Qwen/Qwen2.5-0.5B-Instruct").sha)')
-python training/smoke.py --train --revision "$REV" --length 512 --bundle training/data/bundle --out training/runs/smoke-01
+python training/smoke.py --train --revision "$REV" --length 2048 --bundle training/data/bundle --out training/runs/smoke-01
 ```
 
-基座为原始指令模型，首次训练会下载对应权重。脚本记录提交、运行配置、数据摘要、50 次单样本更新损失、显存峰值、最多 32 条开发样本前后损失和独立适配器。训练只对回答计算损失，LoRA rank 8、alpha 16，目标 `q_proj` 和 `v_proj`，学习率 0.0001。默认 512 token，可显式调到 2,048。超长样本会报错，避免静默截掉答案。若表端选中其他基座，需要先适配其模板、层名和版本并重新测量。
+基座为原始指令模型，首次训练会下载对应权重。脚本记录提交、运行配置、数据摘要、50 次单样本更新损失、显存峰值、最多 32 条开发样本前后损失和独立适配器。训练只对回答计算损失，LoRA rank 8、alpha 16，目标 `q_proj` 和 `v_proj`，学习率 0.0001。序列上限默认 2,048 token，按样本实际长度训练。超长样本会报错，避免静默截掉答案。若表端选中其他基座，需要先适配其模板、层名和版本并重新测量。
 
 ## 导出可注册的 GGUF
 
