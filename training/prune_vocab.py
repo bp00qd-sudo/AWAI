@@ -252,6 +252,27 @@ def select_pruned_vocab(
     u2b = {v: k for k, v in b2u.items()}
     merges = parse_merges(tok_json["model"].get("merges"))
 
+    # Build merge reverse index once for O(1) amortized delta closure across all steps.
+    by_result = {}
+    for left, right in merges:
+        if left in vocab and right in vocab:
+            by_result.setdefault(left + right, []).append((left, right))
+
+    def _expand_delta(seeds, kept_set):
+        delta = []
+        seen_d = set()
+        stack = [s for s in seeds if s in vocab and s not in kept_set]
+        while stack:
+            cur = stack.pop()
+            if cur in kept_set or cur in seen_d:
+                continue
+            seen_d.add(cur)
+            delta.append(cur)
+            for left, right in by_result.get(cur, ()):
+                stack.append(left)
+                stack.append(right)
+        return delta
+
     # 1. Forced tokens: all 256 byte tokens + all added_tokens + config special IDs
     forced = set(added.keys())
     for b_tok in b2u.values():
@@ -261,7 +282,7 @@ def select_pruned_vocab(
         if sid is not None and int(sid) in id_to_tok:
             forced.add(id_to_tok[int(sid)])
 
-    kept = bpe_merge_closure(forced, vocab, merges)
+    kept = set(_expand_delta(forced, set()))
     if len(kept) > target_vocab:
         raise ValueError(f"强制保留词表大小 ({len(kept)}) 超过目标上限 {target_vocab}")
 
@@ -271,35 +292,20 @@ def select_pruned_vocab(
     for tok in ordered_domain:
         if tok in kept:
             continue
-        expanded = kept | bpe_merge_closure([tok], vocab, merges)
-        if len(expanded) <= target_vocab:
-            kept = expanded
+        delta = _expand_delta((tok,), kept)
+        if len(kept) + len(delta) <= target_vocab:
+            kept.update(delta)
 
     # 3. Greedy fill from remaining allowed tokens (ascending original ID ~= higher BPE freq)
     if len(kept) < target_vocab:
         special_set = set(added.keys())
         by_id = sorted(vocab.items(), key=lambda kv: kv[1])
-        by_result = {}
-        for left, right in merges:
-            if left in vocab and right in vocab:
-                by_result.setdefault(left + right, []).append((left, right))
         for tok, _ in by_id:
             if len(kept) >= target_vocab:
                 break
             if tok in kept or not is_allowed_token(tok, u2b, special_set):
                 continue
-            delta = []
-            seen_d = set()
-            stack = [tok]
-            while stack:
-                cur = stack.pop()
-                if cur in kept or cur in seen_d:
-                    continue
-                seen_d.add(cur)
-                delta.append(cur)
-                for left, right in by_result.get(cur, ()):
-                    stack.append(left)
-                    stack.append(right)
+            delta = _expand_delta((tok,), kept)
             if len(kept) + len(delta) <= target_vocab:
                 kept.update(delta)
 
@@ -334,7 +340,10 @@ def rewrite_tokenizer_json(tok_json, kept_ids, old_to_new):
     raw_merges = tok_json["model"].get("merges", [])
     kept_merges = []
     for item in raw_merges:
-        left, right = parse_merges([item])[0]
+        if isinstance(item, str):
+            left, right = item.split(" ")
+        else:
+            left, right = str(item[0]), str(item[1])
         if left in new_vocab and right in new_vocab and (left + right) in new_vocab:
             kept_merges.append(item)
     new_tok["model"]["merges"] = kept_merges
@@ -460,7 +469,7 @@ def validate_pruned_weights(shapes, old_to_new, tied=True):
         raise ValueError("非绑定词嵌入模型缺少 lm_head.weight")
 
 
-def _detect_tokenizer_pre(llama_dir, src_dir):
+def _detect_tokenizer_pre(llama_dir, src_dir, model_key="qwen35"):
     if llama_dir and Path(llama_dir, "convert_hf_to_gguf.py").exists():
         import sys
         from types import SimpleNamespace
@@ -470,11 +479,11 @@ def _detect_tokenizer_pre(llama_dir, src_dir):
             if p not in sys.path:
                 sys.path.insert(0, p)
         from transformers import AutoTokenizer
-        from convert_hf_to_gguf import ModelBase
+        from conversion.base import TextModel
 
         tok = AutoTokenizer.from_pretrained(str(src_dir), trust_remote_code=True)
-        return ModelBase.get_vocab_base_pre(SimpleNamespace(dir_model=Path(src_dir)), tok)
-    return "qwen2"
+        return TextModel.get_vocab_base_pre(SimpleNamespace(dir_model=Path(src_dir)), tok)
+    return "qwen35" if model_key == "qwen35" else "qwen2"
 
 
 def _resolve_source_dir(args):
@@ -581,7 +590,7 @@ def execute(args, root=Path(".")):
     new_cfg = remap_config_ids(cfg, old_to_new, strip_vision=strip_vision)
     tied = bool(new_cfg.get("tie_word_embeddings", new_cfg.get("text_config", {}).get("tie_word_embeddings", False)))
 
-    tokenizer_pre = _detect_tokenizer_pre(args.llama, src_dir)
+    tokenizer_pre = _detect_tokenizer_pre(args.llama, src_dir, model_key=args.model)
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

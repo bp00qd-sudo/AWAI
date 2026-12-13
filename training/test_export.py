@@ -114,26 +114,34 @@ class ExportTests(unittest.TestCase):
         seen_argv = []
         orig_fn = lambda self, tok: "orig"
 
-        class FakeModelBase:
+        class FakeTextModel:
             get_vocab_base_pre = orig_fn
 
         def fake_main():
             seen_argv.append(list(sys.argv))
-            seen_argv.append(FakeModelBase.get_vocab_base_pre(None, None))
+            seen_argv.append(FakeTextModel.get_vocab_base_pre(None, None))
 
-        fake_chg = SimpleNamespace(ModelBase=FakeModelBase, main=fake_main)
+        fake_chg = SimpleNamespace(main=fake_main)
+        fake_conv = SimpleNamespace(base=SimpleNamespace(TextModel=FakeTextModel))
         saved_argv = list(sys.argv)
-        with patch.dict(sys.modules, {"convert_hf_to_gguf": fake_chg}):
+        with patch.dict(
+            sys.modules,
+            {
+                "convert_hf_to_gguf": fake_chg,
+                "conversion": fake_conv,
+                "conversion.base": fake_conv.base,
+            },
+        ):
             ex.convert_pruned_to_bf16_gguf(
                 self.root / "p",
                 self.root / "llama",
                 self.root / "out.gguf",
-                {"family": "qwen35", "tokenizer_pre": "qwen2"},
+                {"family": "qwen35", "tokenizer_pre": "qwen35"},
             )
         self.assertEqual(sys.argv, saved_argv)
-        self.assertIs(FakeModelBase.get_vocab_base_pre, orig_fn)
+        self.assertIs(FakeTextModel.get_vocab_base_pre, orig_fn)
         self.assertIn("--no-mtp", seen_argv[0])
-        self.assertEqual(seen_argv[1], "qwen2")
+        self.assertEqual(seen_argv[1], "qwen35")
 
         a2 = ex.parse([*self.args, "--pruned-hf", "missing-pruned", "--family", "qwen3", "--no-include-cards"])
         w2 = ex.plan(a2)

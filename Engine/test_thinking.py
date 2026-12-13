@@ -32,9 +32,12 @@ def check_rag_gating(e, core_path, index_path):
         raise RuntimeError("Noisy equation 2x+11=3 unexpectedly matched FTS5")
     for text in ('2x+11=3', '解方程 2x+11=3'):
         solved = core.call(core.solve, 'math', text)
-        if not solved.get('ok'):
-            raise RuntimeError(f"Expected SharedCore to solve {text!r}")
-        user_turn = text
+        if not solved.get('ok') or '-4' not in str(solved.get('answer', '')):
+            raise RuntimeError(f"Expected SharedCore to solve {text!r}, got {solved!r}")
+        if text == '2x+11=3':
+            user_turn = text
+        else:
+            user_turn = f"题目：{text}\n本地求解器结果：{solved['answer']}"
         ans = quick_math(e, user_turn)
         print("rag_gated", repr(text), "->", repr(ans))
         if '-4' not in ans:

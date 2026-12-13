@@ -95,11 +95,12 @@ def convert_pruned_to_bf16_gguf(pruned_dir, llama_dir, out_gguf, manifest):
         if p not in sys.path:
             sys.path.insert(0, p)
     import convert_hf_to_gguf as chg
+    from conversion.base import TextModel
 
-    orig = chg.ModelBase.get_vocab_base_pre
+    orig = TextModel.get_vocab_base_pre
     orig_argv = list(sys.argv)
     pre_name = manifest["tokenizer_pre"]
-    chg.ModelBase.get_vocab_base_pre = lambda self, tokenizer: pre_name
+    TextModel.get_vocab_base_pre = lambda self, tokenizer: pre_name
     argv = [
         "convert_hf_to_gguf.py",
         "--outfile",
@@ -115,7 +116,7 @@ def convert_pruned_to_bf16_gguf(pruned_dir, llama_dir, out_gguf, manifest):
         chg.main()
     finally:
         sys.argv = orig_argv
-        chg.ModelBase.get_vocab_base_pre = orig
+        TextModel.get_vocab_base_pre = orig
 
 
 def merge(run, revision, dest):

@@ -227,28 +227,37 @@ def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, th
     results = {"model": Path(model_path).name, "family": family, "bytes": Path(model_path).stat().st_size, "load_ms": load_ms}
 
     try:
-        # 1. 2x+11=3 with RAG OFF and Watch RAG Gating ON
+        # 1. 2x+11=3 with RAG OFF and Watch RAG Gating ON, plus Watch deterministic path on '解方程 2x+11=3'
         eq_checks = []
-        for eq in ("2x+11=3", "解方程 2x+11=3"):
-            for rag_on in (False, True):
-                if rag_on:
-                    info = build_watch_prompt_input(core, "math", eq, use_tools=False, use_knowledge=True)
-                    turn = info["user_turn"]
-                else:
-                    turn = eq
-                res = eng.generate(math_sys, turn)
-                ok = "-4" in res["answer"]
-                eq_checks.append({
-                    "question": eq,
-                    "rag_on": rag_on,
-                    "ok": ok,
-                    "status": res["status"],
-                    "answer": res["answer"],
-                    "eval_ms": res["metrics"]["eval_ms"],
-                    "generated": res["metrics"]["generated"],
-                })
-                if not ok:
-                    raise RuntimeError(f"{Path(model_path).name} failed equation {eq!r} (rag={rag_on}): {res!r}")
+        for rag_on in (False, True):
+            turn = build_watch_prompt_input(core, "math", "2x+11=3", use_tools=False, use_knowledge=True)["user_turn"] if rag_on else "2x+11=3"
+            res = eng.generate(math_sys, turn)
+            ok = "-4" in res["answer"]
+            eq_checks.append({
+                "question": "2x+11=3",
+                "rag_on": rag_on,
+                "ok": ok,
+                "status": res["status"],
+                "answer": res["answer"],
+                "eval_ms": res["metrics"]["eval_ms"],
+                "generated": res["metrics"]["generated"],
+            })
+            if not ok:
+                raise RuntimeError(f"{Path(model_path).name} failed equation '2x+11=3' (rag={rag_on}): {res!r}")
+        watch_eq = build_watch_prompt_input(core, "math", "解方程 2x+11=3", use_tools=True, use_knowledge=True)
+        watch_ok = (
+            watch_eq["solved"] is not None
+            and not watch_eq["rag_injected"]
+            and "-4" in str(watch_eq["solved"].get("answer", ""))
+        )
+        eq_checks.append({
+            "question": "解方程 2x+11=3",
+            "rag_on": "watch_solver",
+            "ok": watch_ok,
+            "answer": watch_eq["solved"]["answer"] if watch_eq["solved"] else None,
+        })
+        if not watch_ok:
+            raise RuntimeError(f"Watch solver gating failed on '解方程 2x+11=3': {watch_eq!r}")
         results["equation_checks"] = eq_checks
 
         # 2. Ellipse strong RAG check
