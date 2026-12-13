@@ -170,21 +170,30 @@ def plan(args):
     }
 
 
-def _check_engine_attach(engine_path, base_gguf, lora_paths):
+def _check_engine_attach(engine_path, base_gguf, lora_paths, family="qwen35"):
+    from types import SimpleNamespace
+
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmarks"))
     from host import Engine
 
-    eng = Engine(engine_path, base_gguf, ctx=512, threads=2)
+    args = SimpleNamespace(
+        engine=Path(engine_path),
+        model=Path(base_gguf),
+        ctx=512,
+        kv=0,
+        threads=2,
+    )
+    eng = Engine(args, family)
     try:
         for lp in lora_paths:
-            eng.set_lora(str(lp), 1.0)
-            if not eng.has_lora():
-                raise RuntimeError(f"Engine 未报告已加载 LoRA: {lp}")
-            eng.set_lora(None, 0.0)
-            if eng.has_lora():
+            with Path(lp).open("rb") as f:
+                ok = eng.set_lora(eng.ctx, f.fileno(), 1.0)
+            if not ok or not eng.has_lora(eng.ctx):
+                raise RuntimeError(f"Engine 未能加载 LoRA: {lp}")
+            if not eng.set_lora(eng.ctx, -1, 0.0) or eng.has_lora(eng.ctx):
                 raise RuntimeError(f"Engine 未能卸载 LoRA: {lp}")
     finally:
-        eng.close()
+        eng.close(eng.ctx)
 
 
 def execute(args, workflow):
@@ -229,7 +238,7 @@ def execute(args, workflow):
     cat_info = build_adapters_catalog(entries, out / "adapters.json")
     engine_checked = False
     if args.engine and args.base_gguf:
-        _check_engine_attach(args.engine, args.base_gguf, exported_files)
+        _check_engine_attach(args.engine, args.base_gguf, exported_files, family=workflow["family"])
         engine_checked = True
 
     return {

@@ -1,0 +1,86 @@
+name: Prune and quantize GGUF
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Model key from training/smoke.py
+        required: true
+        default: qwen35
+      target_vocab:
+        description: Target pruned vocabulary size (multiple of 128)
+        required: true
+        default: "49152"
+      quant:
+        description: GGUF quantization type
+        required: true
+        default: Q4_K_M
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: "1"
+jobs:
+  prune-quantize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install build and CPU ML dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
+            torch safetensors "transformers>=5.24" tokenizers huggingface-hub sentencepiece protobuf
+      - name: Checkout clean pinned llama.cpp
+        run: |
+          pin=bbad387cf9a58ed19722e3a14ea7bdf35331f067
+          git init build/llama-tools
+          git -C build/llama-tools remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C build/llama-tools fetch --depth 1 origin "$pin"
+          git -C build/llama-tools checkout "$pin"
+      - name: Prune vocabulary and slice HF weights
+        run: |
+          python training/prune_vocab.py \
+            --model "${{ inputs.model }}" \
+            --target-vocab "${{ inputs.target_vocab }}" \
+            --llama build/llama-tools \
+            --out build/pruned_hf \
+            --execute
+      - name: Convert to BF16 GGUF and quantize
+        run: |
+          python training/export_gguf.py \
+            --pruned-hf build/pruned_hf \
+            --llama build/llama-tools \
+            --quant "${{ inputs.quant }}" \
+            --out build/pruned_gguf \
+            --execute
+      - name: Build Linux host engine and certify pruned GGUF
+        run: |
+          cmake -S benchmarks -B build/host -DCMAKE_BUILD_TYPE=Release -DLLAMA_SOURCE_DIR="$PWD/build/llama-tools"
+          cmake --build build/host --target awaicore awaihost --parallel 3
+          python knowledge/build.py knowledge/cards.tsv knowledge/awai.sqlite --core build/host/core/libawaicore.so
+          pruned_gguf=$(find build/pruned_gguf -maxdepth 1 -name 'AWAI-*-pruned-*.gguf' | head -n 1)
+          test -n "$pruned_gguf"
+          python tools/pc_certify.py certify \
+            --host-dir build/host \
+            --index knowledge/awai.sqlite \
+            --model "$pruned_gguf" \
+            --family "${{ inputs.model }}" \
+            --out build/pruned_cert
+      - name: Stage pruned artifact bundle
+        run: |
+          mkdir -p build/pruned-dist
+          cp build/pruned_gguf/AWAI-*-pruned-*.gguf build/pruned-dist/
+          cp build/pruned_gguf/export.json build/pruned-dist/
+          cp build/pruned_hf/prune_manifest.json build/pruned-dist/
+          cp build/pruned_cert/report.json build/pruned-dist/
+      - uses: actions/upload-artifact@v6
+        with:
+          name: awai-pruned-gguf
+          path: build/pruned-dist/
+          retention-days: 7
+          if-no-files-found: error

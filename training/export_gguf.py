@@ -90,15 +90,31 @@ def validate_pruned_hf(pruned_dir):
 
 
 def convert_pruned_to_bf16_gguf(pruned_dir, llama_dir, out_gguf, manifest):
-    sys.path.insert(0, str(Path(llama_dir).resolve()))
+    resolved = Path(llama_dir).resolve()
+    for p in (str(resolved / "gguf-py"), str(resolved)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
     import convert_hf_to_gguf as chg
 
     orig = chg.ModelBase.get_vocab_base_pre
+    orig_argv = list(sys.argv)
     pre_name = manifest["tokenizer_pre"]
     chg.ModelBase.get_vocab_base_pre = lambda self, tokenizer: pre_name
+    argv = [
+        "convert_hf_to_gguf.py",
+        "--outfile",
+        str(out_gguf),
+        "--outtype",
+        "bf16",
+    ]
+    if manifest.get("family") == "qwen35":
+        argv.append("--no-mtp")
+    argv.append(str(Path(pruned_dir).resolve()))
+    sys.argv = argv
     try:
-        chg.main(["--outfile", str(out_gguf), "--outtype", "bf16", str(Path(pruned_dir).resolve())])
+        chg.main()
     finally:
+        sys.argv = orig_argv
         chg.ModelBase.get_vocab_base_pre = orig
 
 
@@ -236,7 +252,8 @@ def plan(a):
                                "--outfile", source, "--outtype", "bf16"]
     elif a.pruned_hf:
         commands["convert"] = [sys.executable, src / "convert_hf_to_gguf.py", a.pruned_hf.resolve(),
-                               "--outfile", source, "--outtype", "bf16"]
+                               "--outfile", source, "--outtype", "bf16",
+                               *(["--no-mtp"] if family == "qwen35" else [])]
     matrix = out / "imatrix.gguf"
     if a.calibration:
         commands["imatrix"] = [tools / ("llama-imatrix" + suffix), "-m", source,

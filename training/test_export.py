@@ -108,7 +108,32 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(workflow["mode"], "pruned_hf_bf16")
         self.assertTrue(workflow["include_cards"])
         self.assertIn("convert", workflow["commands"])
+        self.assertIn("--no-mtp", workflow["commands"]["convert"])
         self.assertFalse(self.out.exists())
+
+        seen_argv = []
+        orig_fn = lambda self, tok: "orig"
+
+        class FakeModelBase:
+            get_vocab_base_pre = orig_fn
+
+        def fake_main():
+            seen_argv.append(list(sys.argv))
+            seen_argv.append(FakeModelBase.get_vocab_base_pre(None, None))
+
+        fake_chg = SimpleNamespace(ModelBase=FakeModelBase, main=fake_main)
+        saved_argv = list(sys.argv)
+        with patch.dict(sys.modules, {"convert_hf_to_gguf": fake_chg}):
+            ex.convert_pruned_to_bf16_gguf(
+                self.root / "p",
+                self.root / "llama",
+                self.root / "out.gguf",
+                {"family": "qwen35", "tokenizer_pre": "qwen2"},
+            )
+        self.assertEqual(sys.argv, saved_argv)
+        self.assertIs(FakeModelBase.get_vocab_base_pre, orig_fn)
+        self.assertIn("--no-mtp", seen_argv[0])
+        self.assertEqual(seen_argv[1], "qwen2")
 
         a2 = ex.parse([*self.args, "--pruned-hf", "missing-pruned", "--family", "qwen3", "--no-include-cards"])
         w2 = ex.plan(a2)

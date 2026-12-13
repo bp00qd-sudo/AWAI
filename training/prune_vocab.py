@@ -355,6 +355,23 @@ def rewrite_tokenizer_json(tok_json, kept_ids, old_to_new):
     return new_tok, pre_sha
 
 
+def rewrite_tokenizer_config(tok_cfg, old_to_new):
+    """Remap integer string keys in tokenizer_config.json added_tokens_decoder."""
+    out = json.loads(json.dumps(tok_cfg))
+    decoder = out.get("added_tokens_decoder")
+    if isinstance(decoder, dict):
+        remapped = {}
+        for k, v in decoder.items():
+            try:
+                oid = int(k)
+            except (TypeError, ValueError):
+                continue
+            if oid in old_to_new:
+                remapped[str(old_to_new[oid])] = v
+        out["added_tokens_decoder"] = dict(sorted(remapped.items(), key=lambda kv: int(kv[0])))
+    return out
+
+
 def _remap_id_field(val, old_to_new, field_name):
     if val is None:
         return None
@@ -375,6 +392,13 @@ def _remap_id_field(val, old_to_new, field_name):
 def remap_config_ids(cfg, old_to_new, strip_vision=False):
     """Remap vocab_size and special token IDs in HF config.json / generation_config.json."""
     out = json.loads(json.dumps(cfg))
+    if strip_vision and isinstance(out.get("text_config"), dict):
+        tc = json.loads(json.dumps(out["text_config"]))
+        for inherit_key in ("transformers_version", "tie_word_embeddings"):
+            if inherit_key in out and inherit_key not in tc:
+                tc[inherit_key] = out[inherit_key]
+        out = tc
+        out["architectures"] = ["Qwen3_5ForCausalLM"]
     out["vocab_size"] = len(old_to_new)
     for key in ("bos_token_id", "eos_token_id", "pad_token_id", "unk_token_id", "decoder_start_token_id"):
         if key in out:
@@ -386,7 +410,16 @@ def remap_config_ids(cfg, old_to_new, strip_vision=False):
             if key in tc:
                 tc[key] = _remap_id_field(tc[key], old_to_new, f"text_config.{key}")
     if strip_vision:
-        out.pop("vision_config", None)
+        for drop in (
+            "vision_config",
+            "image_token_id",
+            "video_token_id",
+            "vision_start_token_id",
+            "vision_end_token_id",
+            "mtp_num_hidden_layers",
+            "mtp_use_dedicated_embeddings",
+        ):
+            out.pop(drop, None)
     return out
 
 
@@ -406,11 +439,13 @@ def _collect_config_special_ids(cfg):
 
 
 def validate_pruned_weights(shapes, old_to_new, tied=True):
-    """Verify pruned weight shapes have zero visual tensors and matched vocab rows."""
+    """Verify pruned weight shapes have zero visual/MTP tensors and matched vocab rows."""
     target = len(old_to_new)
     for name in shapes:
         if "visual." in name:
             raise ValueError(f"裁剪权重中仍包含视觉权重: {name}")
+        if name.startswith("mtp.") or name.startswith("model.mtp."):
+            raise ValueError(f"裁剪权重中仍包含 MTP 权重: {name}")
     embed_keys = [k for k in shapes if k.endswith("embed_tokens.weight")]
     if not embed_keys:
         raise ValueError("缺少 embed_tokens.weight")
@@ -428,11 +463,17 @@ def validate_pruned_weights(shapes, old_to_new, tied=True):
 def _detect_tokenizer_pre(llama_dir, src_dir):
     if llama_dir and Path(llama_dir, "convert_hf_to_gguf.py").exists():
         import sys
-        sys.path.insert(0, str(Path(llama_dir).resolve()))
+        from types import SimpleNamespace
+
+        resolved = Path(llama_dir).resolve()
+        for p in (str(resolved / "gguf-py"), str(resolved)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
         from transformers import AutoTokenizer
         from convert_hf_to_gguf import ModelBase
+
         tok = AutoTokenizer.from_pretrained(str(src_dir), trust_remote_code=True)
-        return ModelBase.get_vocab_base_pre(None, tok)
+        return ModelBase.get_vocab_base_pre(SimpleNamespace(dir_model=Path(src_dir)), tok)
     return "qwen2"
 
 
@@ -473,9 +514,11 @@ def _slice_hf_weights(src_dir, out_dir, kept_ids, old_to_new, strip_vision=False
         tensors = load_file(str(src_dir / shard), device="cpu")
         kept_tensors = {}
         for k, v in tensors.items():
-            if strip_vision and ("visual." in k):
+            if strip_vision and ("visual." in k or k.startswith("mtp.") or k.startswith("model.mtp.")):
                 stripped.append(k)
                 continue
+            if strip_vision and k.startswith("model.language_model."):
+                k = "model." + k[len("model.language_model."):]
             if k.endswith("embed_tokens.weight") or k == "lm_head.weight" or k.endswith(".lm_head.weight"):
                 v = v[idx_tensor].contiguous()
             kept_tensors[k] = v
@@ -485,11 +528,7 @@ def _slice_hf_weights(src_dir, out_dir, kept_ids, old_to_new, strip_vision=False
             save_file(kept_tensors, str(out_dir / shard), metadata={"format": "pt"})
             out_shards.append(shard)
 
-    if len(out_shards) == 1 and out_shards[0] != "model.safetensors" and not index_path.exists():
-        pass
     if index_path.exists():
-        for name, shard in list(new_weight_map.items()):
-            pass
         new_index = {
             "metadata": {"total_size": sum((out_dir / s).stat().st_size for s in out_shards)},
             "weight_map": new_weight_map,
@@ -546,7 +585,14 @@ def execute(args, root=Path(".")):
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    for meta in ("tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja"):
+    tok_cfg_path = src_dir / "tokenizer_config.json"
+    if tok_cfg_path.exists():
+        tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        new_tok_cfg = rewrite_tokenizer_config(tok_cfg, old_to_new)
+        (out_dir / "tokenizer_config.json").write_text(
+            json.dumps(new_tok_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    for meta in ("special_tokens_map.json", "chat_template.jinja"):
         if (src_dir / meta).exists():
             shutil.copy2(src_dir / meta, out_dir / meta)
 

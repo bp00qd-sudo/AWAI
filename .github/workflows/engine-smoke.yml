@@ -40,3 +40,53 @@ jobs:
           name: cpu-smoke
           path: build/smoke/
           if-no-files-found: warn
+  windows-host:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build CPU core and engine DLLs for Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = 'bbad387cf9a58ed19722e3a14ea7bdf35331f067'
+          New-Item -ItemType Directory -Force -Path build/llama | Out-Null
+          curl.exe -fsSL --retry 3 "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/$pin" -o build/llama.tar.gz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar.exe -xzf build/llama.tar.gz -C build/llama --strip-components=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S benchmarks -B build/host -DCMAKE_BUILD_TYPE=Release -DLLAMA_SOURCE_DIR="$PWD/build/llama"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build/host --config Release --target awaicore awaihost --parallel 3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run MNN and Qwen3 checks on Windows DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python models/fetch.py mnn
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python knowledge/build.py knowledge/cards.tsv knowledge/awai.sqlite --core build/host/core/Release/awaicore.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python Engine/test_pipeline.py --engine build/host/Release/awaihost.dll --model build/models/MNN-Pocket-0.3B-Instruct-Q4_1.gguf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python models/fetch.py qwen3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python Engine/test_thinking.py --engine build/host/Release/awaihost.dll --model build/models/Qwen3-0.6B-Q4_K_M.gguf --core build/host/core/Release/awaicore.dll --index knowledge/awai.sqlite
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path build/win-dist | Out-Null
+          Copy-Item build/host/core/Release/awaicore.dll build/win-dist/
+          Copy-Item build/host/Release/awaihost.dll build/win-dist/
+          Copy-Item knowledge/awai.sqlite build/win-dist/
+      - uses: actions/upload-artifact@v6
+        with:
+          name: awai-windows-host
+          path: build/win-dist/
+          retention-days: 7
+          if-no-files-found: error

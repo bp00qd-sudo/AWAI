@@ -183,6 +183,32 @@ class DataChecks(unittest.TestCase):
                 with patch.dict(sys.modules, {"gguf": fake_bad}), self.assertRaises(ValueError):
                     el.verify_lora_tensors(lora, "qwen35")
 
+            calls = []
+
+            class FakeEngine:
+                def __init__(self, args, family):
+                    self.ctx = "CTX"
+                    self.attached = False
+                    calls.append(("init", family, args.model))
+
+                def set_lora(self, ctx, fd, scale):
+                    calls.append(("set_lora", ctx, fd >= 0, scale))
+                    self.attached = fd >= 0
+                    return True
+
+                def has_lora(self, ctx):
+                    return self.attached
+
+                def close(self, ctx):
+                    calls.append(("close", ctx))
+
+            with patch.dict(sys.modules, {"host": SimpleNamespace(Engine=FakeEngine)}):
+                el._check_engine_attach(root / "eng.dll", root / "base.gguf", [lora], family="qwen35")
+            self.assertEqual(calls[0][0:2], ("init", "qwen35"))
+            self.assertIn(("set_lora", "CTX", True, 1.0), calls)
+            self.assertIn(("set_lora", "CTX", False, 0.0), calls)
+            self.assertEqual(calls[-1], ("close", "CTX"))
+
 
 if __name__ == "__main__":
     unittest.main()

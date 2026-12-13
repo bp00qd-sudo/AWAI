@@ -144,19 +144,39 @@ class PruneVocabTests(unittest.TestCase):
             "architectures": ["Qwen3_5ForConditionalGeneration"],
             "vocab_size": 500,
             "eos_token_id": [eos_id, im_end],
+            "image_token_id": 999999,
             "vision_config": {"depth": 12},
             "text_config": {
+                "model_type": "qwen3_5_text",
                 "vocab_size": 500,
                 "bos_token_id": im_start,
                 "eos_token_id": [eos_id, im_end],
+                "mtp_num_hidden_layers": 1,
             },
         }
         remapped = pv.remap_config_ids(cfg, old_to_new, strip_vision=True)
         self.assertNotIn("vision_config", remapped)
+        self.assertNotIn("text_config", remapped)
+        self.assertNotIn("image_token_id", remapped)
+        self.assertNotIn("mtp_num_hidden_layers", remapped)
+        self.assertEqual(remapped["architectures"], ["Qwen3_5ForCausalLM"])
+        self.assertEqual(remapped["model_type"], "qwen3_5_text")
         self.assertEqual(remapped["vocab_size"], len(old_to_new))
         self.assertEqual(remapped["eos_token_id"], [old_to_new[eos_id], old_to_new[im_end]])
-        self.assertEqual(remapped["text_config"]["bos_token_id"], old_to_new[im_start])
-        self.assertEqual(remapped["text_config"]["vocab_size"], len(old_to_new))
+        self.assertEqual(remapped["bos_token_id"], old_to_new[im_start])
+
+        tok_cfg = {
+            "tokenizer_class": "Qwen2Tokenizer",
+            "added_tokens_decoder": {
+                str(eos_id): {"content": "<|endoftext|>"},
+                "999999": {"content": "<|image_pad|>"},
+            },
+        }
+        remapped_tc = pv.rewrite_tokenizer_config(tok_cfg, old_to_new)
+        self.assertEqual(
+            remapped_tc["added_tokens_decoder"],
+            {str(old_to_new[eos_id]): {"content": "<|endoftext|>"}},
+        )
 
     def test_weight_shape_validation(self):
         old_to_new = {0: 0, 1: 1, 2: 2, 3: 3}
@@ -167,6 +187,12 @@ class PruneVocabTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pv.validate_pruned_weights(
                 {"model.embed_tokens.weight": (4, 16), "model.visual.patch_embed.weight": (8, 8)},
+                old_to_new,
+                tied=True,
+            )
+        with self.assertRaises(ValueError):
+            pv.validate_pruned_weights(
+                {"model.embed_tokens.weight": (4, 16), "mtp.fc.weight": (16, 16)},
                 old_to_new,
                 tied=True,
             )
