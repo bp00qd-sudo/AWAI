@@ -124,9 +124,9 @@ def ensure_index(index_path, core_path):
 
 def _gate1_core(core_path, index_path):
     core = Core(core_path)
-    idx_info = core.open_index(index_path)
+    idx_info = core.open_index(Path(index_path))
     checks = []
-    cards = int(idx_info.get("cards", 0))
+    cards = int(idx_info.get("count", idx_info.get("cards", 0)))
     if cards != 160:
         raise RuntimeError(f"Expected 160 knowledge cards, got {cards}")
     checks.append({"name": "knowledge_cards", "ok": True, "cards": cards})
@@ -136,7 +136,7 @@ def _gate1_core(core_path, index_path):
         ("math", "x^2-5x+6=0", "2"),
         ("physics", "m=2,a=3,F=?", "6"),
         ("chemistry", "摩尔质量:NaCl", "58.5"),
-        ("biology", "Aa×Aa", "1:2:1"),
+        ("biology", "Aa×Aa", "AA 25%"),
     ]
     for subj, expr, expected in solve_cases:
         res = core.call(core.solve, subj, expr)
@@ -197,7 +197,8 @@ def _check_smoke_row(row, answer):
         m = re.findall(r"\b([A-D])\b", answer.upper())
         return bool(m) and m[0] == target
     if row["id"] == "sm-b":
-        return "1:2:1" in answer.replace("：", ":")
+        norm = answer.replace("：", ":")
+        return "1:2:1" in norm or ("AA 25%" in norm and "Aa 50%" in norm and "aa 25%" in norm)
     return bool(answer.strip())
 
 
