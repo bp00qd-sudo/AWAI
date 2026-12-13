@@ -135,7 +135,7 @@ def ask(row, model, base, key, max_tokens=256):
             "User-Agent": "AWAI/7.2",
         },
     )
-    with build_opener(NoRedirect()).open(req, timeout=90) as response:
+    with build_opener(NoRedirect()).open(req, timeout=150) as response:
         reply = json.loads(response.read(2_000_000))
     choice = reply["choices"][0]
     ans = choice["message"]["content"]
@@ -309,9 +309,10 @@ def verify_with_core(rows, core_path):
             raise ValueError(f"{row['id']} 确定性计算校验失败: {expr}")
         snippet = row.get("expected_snippet")
         if snippet:
-            if snippet not in res["answer"]:
+            norm_snip = snippet.replace("\u2212", "-")
+            if norm_snip not in res["answer"].replace("\u2212", "-"):
                 raise ValueError(f"{row['id']} 求解结果不含预期片段 {snippet!r}")
-            if row.get("answer") and snippet not in row["answer"]:
+            if row.get("answer") and norm_snip not in row["answer"].replace("\u2212", "-"):
                 raise ValueError(f"{row['id']} 教师答案与程序计算不一致，缺少 {snippet!r}")
         checked += 1
     return checked
