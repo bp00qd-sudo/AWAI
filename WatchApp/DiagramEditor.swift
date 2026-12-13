@@ -169,7 +169,7 @@ private struct FigureEditor: View {
                     }
                 }.disabled(undo.isEmpty)
                 if !draft.nodes.isEmpty {
-                    Text(summary).font(.footnote)
+                    Text(PaperMath.display(summary, chemistry:mode == "chemistry")).font(.footnote)
                     #if AWAI_ENGINE
                     NavigationLink("确认并提问") { ChatView(draft:doc) }
                     #endif

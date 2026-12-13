@@ -586,12 +586,14 @@ struct ChatView: View {
                 if chat.thinking { Button("现在作答") { chat.conclude() } }
                 Button(chat.testing ? "中止测试" : "暂停") { chat.stop() }
             }
-            if !chat.output.isEmpty { Text(chat.output) }
+            if !chat.output.isEmpty { Text(PaperMath.display(chat.output, chemistry:subject == .chemistry)) }
             if !chat.busy {
                 if let saved = chat.saved[subject] {
                     Section("上次暂停 · " + saved.subject.label) {
-                        Text(saved.question)
-                        if chat.output.isEmpty && !saved.answer.isEmpty { Text(saved.answer) }
+                        Text(PaperMath.display(saved.question, chemistry:subject == .chemistry))
+                        if chat.output.isEmpty && !saved.answer.isEmpty {
+                            Text(PaperMath.display(saved.answer, chemistry:subject == .chemistry))
+                        }
                         if let matching = models.first(where: { $0.sha256 == saved.sha }) {
                             Button(saved.sampling > 0 ? "继续 +60 秒" : "继续作答") {
                                 modelID = matching.id

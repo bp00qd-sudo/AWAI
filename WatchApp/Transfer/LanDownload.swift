@@ -2,6 +2,15 @@ import Foundation
 import SwiftUI
 
 struct TransferView: View {
+    private struct Preset: Decodable {
+        let name, sha256: String
+    }
+    private static let presets: [Preset] = {
+        guard let url = Bundle.main.url(forResource:"manifest", withExtension:"json"),
+              let bytes = try? Data(contentsOf:url),
+              let items = try? JSONDecoder().decode([Preset].self, from:bytes) else { return [] }
+        return items.filter { TransferSpec.validDigest($0.sha256) }
+    }()
     @ObservedObject private var transfer = WatchTransfer.shared
     @AppStorage("awai.lan.base") private var host = "http://192.168.1.2:8080"
     @AppStorage("awai.lan.digest") private var digest = TransferSpec.testDigest
@@ -14,6 +23,23 @@ struct TransferView: View {
             }
             Section("P7 · 局域网") {
                 TextField("Windows 地址", text: $host)
+                if !Self.presets.isEmpty {
+                    NavigationLink("选择模型摘要") {
+                        List(Self.presets, id:\.sha256) { item in
+                            Button {
+                                digest = item.sha256
+                            } label: {
+                                HStack {
+                                    Text(item.name)
+                                    if digest == item.sha256 { Image(systemName:"checkmark") }
+                                }
+                            }
+                        }.navigationTitle("内置清单")
+                    }
+                    if let item = Self.presets.first(where: { $0.sha256 == digest }) {
+                        Text(item.name).font(.caption2).foregroundStyle(.mint)
+                    }
+                }
                 TextField("文件 SHA-256", text: $digest)
                 Button("恢复测试文件摘要") { digest = TransferSpec.testDigest }
                 Picker("每块 MiB", selection: $chunkMiB) {

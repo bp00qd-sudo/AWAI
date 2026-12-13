@@ -33,13 +33,13 @@ struct StudyTools: View {
             }
             Section("题目") {
                 TextField("输入条件",text:$prompt)
-                Button("例  " + samples[index]) { prompt=samples[index]; answer="" }.font(.caption2)
+                Button("例  " + PaperMath.display(samples[index], chemistry:index == 2)) { prompt=samples[index]; answer="" }.font(.caption2)
                 NavigationLink("符号键盘") { SymbolPad(text:$prompt) }
                 Button("求解") { calculate(false) }.disabled(prompt.isEmpty)
                 Button("查知识点") { calculate(true) }.disabled(prompt.isEmpty)
             }
             if !answer.isEmpty {
-                Text(answer).foregroundStyle(.mint)
+                Text(PaperMath.display(answer, chemistry:index == 2)).foregroundStyle(.mint)
             }
         }.navigationTitle("学科工具")
     }
@@ -55,7 +55,7 @@ struct SymbolPad: View {
     let keys = ["7","8","9","÷","4","5","6","×","1","2","3","−","0",".","=","+","x","²","(",")","^",",","?","→"]
     var body: some View {
         ScrollView {
-            Text(text.isEmpty ? "输入算式" : text).font(.body.monospacedDigit())
+            Text(text.isEmpty ? "输入算式" : PaperMath.display(text)).font(.body.monospacedDigit())
             LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:3),count:4),spacing:3) {
                 ForEach(keys,id:\.self) { key in
                     Button(key) { text.append(contentsOf:key) }.buttonStyle(.bordered)
@@ -97,7 +97,7 @@ struct CircuitForm: View {
                 result = (parallel ? "1/R=1/R₁+1/R₂" : "R=R₁+R₂") +
                     String(format:"\nR=%.6g Ω\n",resistance) + solved(doc.mode,doc.question)
             }
-            Text(result).foregroundStyle(.mint)
+            Text(PaperMath.display(result)).foregroundStyle(.mint)
         }.navigationTitle(parallel ? "并联":"串联")
         .onChange(of:[voltage,r1,r2,String(parallel)]) { _,_ in result="" }
     }
@@ -146,7 +146,7 @@ struct ForceForm: View {
             TextField("质量 kg", text:$mass)
             TextField("加速度 m/s²",text:$acceleration)
             Button("求合力") { result=solved("physics","m=\(mass),a=\(acceleration),F=?") }
-            Text(result)
+            Text(PaperMath.display(result))
         }.navigationTitle("水平受力").onChange(of:[mass,acceleration]) { _,_ in result="" }
     }
 }
@@ -158,7 +158,7 @@ struct QuadraticForm: View {
     @State private var result=""
     var body: some View {
         Form {
-            Text("ax² + bx + c = 0")
+            Text("ax平方 + bx + c = 0")
             TextField("a",text:$a)
             TextField("b",text:$b)
             TextField("c",text:$c)
@@ -170,7 +170,7 @@ struct QuadraticForm: View {
                     (c.hasPrefix("-") ? "" : "+") + c + "=0"
                 result=solved("math",eq)
             }
-            Text(result)
+            Text(PaperMath.display(result))
         }.navigationTitle("二次方程").onChange(of:[a,b,c]) { _,_ in result="" }
     }
 }
@@ -182,7 +182,7 @@ struct CrossForm: View {
         Form {
             Picker("亲本 1",selection:$first) { ForEach(["AA","Aa","aa"],id:\.self) { Text($0) } }
             Picker("亲本 2",selection:$second) { ForEach(["AA","Aa","aa"],id:\.self) { Text($0) } }
-            Text(solved("biology",first+"*"+second)).foregroundStyle(.mint)
+            Text(PaperMath.display(solved("biology",first+"*"+second))).foregroundStyle(.mint)
         }.navigationTitle("遗传")
     }
 }

@@ -3,6 +3,8 @@
 set -eo pipefail
 variant=${1:-probe}
 mkdir -p build/{lib,reports} artifacts
+xcrun swiftc WatchApp/PaperMath.swift tests/PaperMathTests.swift -o build/check-paper-math
+build/check-paper-math
 python3 knowledge/build.py knowledge/cards.tsv knowledge/awai.sqlite
 arch=(-DCMAKE_SYSTEM_NAME=watchOS -DCMAKE_OSX_SYSROOT=watchos -DCMAKE_OSX_ARCHITECTURES=arm64
       -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
@@ -14,7 +16,6 @@ if grep -E '[[:space:]]_sqlite3' build/reports/core-symbols.txt; then exit 1; fi
 flags=()
 profiles=(A B)
 if [[ "$variant" == engine ]]; then
-  profiles=(A)
   pin=bbad387cf9a58ed19722e3a14ea7bdf35331f067
   mkdir -p build/llama
   curl -fLsS --retry 3 "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/$pin" | tar xz -C build/llama --strip-components=1
