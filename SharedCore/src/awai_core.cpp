@@ -166,14 +166,14 @@ string probe() {
     return os.str();
 }
 
-string search(const string &mode, const string &s) {
+string search(const string &mode, const string &chapter, const string &s) {
     const string match = tokenize(s,true);
     if (match.empty()) return response({"no_search_terms",{}});
     AwaiCard external[3];
     int found;
     {
         std::lock_guard<std::mutex> lock(knowledgeLock);
-        found = awai_db_query(mode.c_str(),match.c_str(),external);
+        found = awai_db_query(mode.c_str(),chapter.c_str(),match.c_str(),external);
         if (found < 0) awai_db_deactivate();
     }
     if (found > 0) {
@@ -183,10 +183,14 @@ string search(const string &mode, const string &s) {
            << quote(external[0].text) << ",\"hits\":[";
         for (int i=0; i<found; ++i) {
             if (i) os << ',';
-            os << "{\"row\":" << external[i].hit.row << ",\"bm25\":" << external[i].hit.score
-               << ",\"text\":" << quote(external[i].text) << "}";
+            os << "{\"row\":" << external[i].hit.row << ",\"bm25\":" << external[i].hit.score;
+            if (external[i].chapter[0]) os << ",\"chapter\":" << quote(external[i].chapter);
+            os << ",\"text\":" << quote(external[i].text) << "}";
         }
         return os.str()+"]}";
+    }
+    if (!chapter.empty()) {
+        return R"({"ok":false,"source":"external","tool":"fts5","answer":"","hits":[]})";
     }
     std::vector<string> text, indexed;
     for (auto &doc : examples) {
@@ -205,10 +209,20 @@ string search(const string &mode, const string &s) {
 
 char *run(const char *mode, const char *input, bool lookup) {
     try {
-        string m = modeFor(mode);
-        if (m.empty() || !input || !*input || std::strlen(input)>4096)
+        if (!mode || !input || !*input || std::strlen(input)>4096)
             return copy(response({"invalid_input",{}}));
-        return copy(lookup ? search(m,input) : response(solve(m,input)));
+        string raw(mode), chapter;
+        if (lookup) {
+            auto slash = raw.find('/');
+            if (slash != string::npos) {
+                chapter = raw.substr(slash + 1);
+                raw = raw.substr(0, slash);
+                if (chapter.size() > 128) return copy(response({"invalid_input",{}}));
+            }
+        }
+        string m = modeFor(raw.c_str());
+        if (m.empty()) return copy(response({"invalid_input",{}}));
+        return copy(lookup ? search(m,chapter,input) : response(solve(m,input)));
     } catch (...) { return nullptr; }
 }
 }

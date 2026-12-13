@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-def verify(path, required=(), benchmark=False):
+def verify(path, required=(), benchmark=False, switches=False, recovery=False):
     path = Path(path)
     issues = []
     try:
@@ -19,7 +19,7 @@ def verify(path, required=(), benchmark=False):
             issues.append('digest file names a different export')
     except (OSError, UnicodeError) as e:
         return {'file': path.name, 'ok': False, 'issues': [str(e)]}
-    states, complete, ordered = {}, set(), []
+    states, complete, ordered, sw_rows, rc_rows = {}, set(), [], [], []
     run = None
     for n, line in enumerate(data.splitlines(), 1):
         try:
@@ -49,6 +49,10 @@ def verify(path, required=(), benchmark=False):
                     complete.add(item)
                 if item.startswith('Q') and item[1:].isdigit():
                     ordered.append(obj)
+                elif item.startswith('SW') and item[2:].isdigit():
+                    sw_rows.append(obj)
+                elif item.startswith('RC') and item[2:].isdigit():
+                    rc_rows.append(obj)
             # Intermediate events may be repeated or arrive between started and
             # the terminal record. They remain in the same item lifecycle.
             elif item in ('P6', 'P7') and status in ('received', 'queued', 'metrics', 'verified', 'retry'):
@@ -85,6 +89,52 @@ def verify(path, required=(), benchmark=False):
         report['short_p90_seconds'] = p90 if math.isfinite(p90) else None
         if p90 > 20:
             issues.append('short P90 failed or incomplete timing data')
+    if switches:
+        modes = ('math', 'physics', 'chemistry', 'biology', 'general')
+        expected_pairs = {(a, b): 0 for a in modes for b in modes if a != b}
+        if [x['item_id'] for x in sw_rows] != [f'SW{i:03d}' for i in range(1, 101)]:
+            issues.append('expected exactly SW001 through SW100 in order')
+        max_s = 0.0
+        for row in sw_rows:
+            details = row.get('details', {})
+            pair = (details.get('from'), details.get('to')) if isinstance(details, dict) else (None, None)
+            dur = details.get('seconds') if isinstance(details, dict) else None
+            if pair not in expected_pairs or type(dur) not in (int, float) or not (0 <= dur < math.inf):
+                issues.append(f"{row['item_id']}: invalid mode switch details")
+                continue
+            expected_pairs[pair] += 1
+            max_s = max(max_s, float(dur))
+            if dur > 5.0:
+                issues.append(f"{row['item_id']}: switch exceeded 5.0s ({dur})")
+        if any(c != 5 for c in expected_pairs.values()):
+            issues.append('expected each of the 20 directed mode transitions exactly 5 times')
+        report['max_switch_seconds'] = max_s
+    if recovery:
+        if [x['item_id'] for x in rc_rows] != [f'RC{i:02d}' for i in range(1, 21)]:
+            issues.append('expected exactly RC01 through RC20 in order')
+        light_ok = bin_match = bin_skip = bin_diverge = 0
+        for row in rc_rows:
+            details = row.get('details', {})
+            if not isinstance(details, dict) or type(details.get('light_preserved')) is not bool:
+                issues.append(f"{row['item_id']}: missing recovery details")
+                continue
+            if details['light_preserved']:
+                light_ok += 1
+            status_bin = details.get('binary_status')
+            if status_bin == 'matched':
+                bin_match += 1
+            elif status_bin == 'skipped':
+                bin_skip += 1
+            elif status_bin == 'diverged':
+                bin_diverge += 1
+            else:
+                issues.append(f"{row['item_id']}: invalid binary_status {status_bin!r}")
+        report['recovery'] = dict(light_preserved=light_ok, binary_matched=bin_match,
+                                  binary_skipped=bin_skip, binary_diverged=bin_diverge)
+        if light_ok < 20:
+            issues.append(f'light recovery preserved {light_ok}/20')
+        if bin_diverge > 0:
+            issues.append(f'binary recovery diverged on {bin_diverge} points')
     report['ok'] = not issues
     return report
 
@@ -94,9 +144,11 @@ def main():
     ap.add_argument('path', type=Path)
     ap.add_argument('--require', default='', help='comma separated completed items')
     ap.add_argument('--benchmark', action='store_true')
+    ap.add_argument('--switches', action='store_true')
+    ap.add_argument('--recovery', action='store_true')
     a = ap.parse_args()
     files = sorted(a.path.rglob('*.jsonl')) if a.path.is_dir() else [a.path]
-    reports = [verify(p, filter(None,a.require.split(',')), a.benchmark) for p in files]
+    reports = [verify(p, filter(None,a.require.split(',')), a.benchmark, a.switches, a.recovery) for p in files]
     if a.path.is_dir():
         for side in a.path.rglob('*.sha256'):
             if not side.with_suffix('.jsonl').is_file():

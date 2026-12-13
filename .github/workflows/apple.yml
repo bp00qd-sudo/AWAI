@@ -8,6 +8,12 @@ on:
         type: choice
         options: [probe, engine]
         default: probe
+      arm_arch:
+        description: Optional experimental GGML_CPU_ARM_ARCH (baseline leaves it empty per v7.2)
+        required: false
+        type: choice
+        options: ["baseline", "armv8.2-a+fp16+dotprod", "armv8.5-a+fp16+dotprod", "armv8.6-a+fp16+dotprod+i8mm+bf16"]
+        default: "baseline"
 permissions:
   contents: read
 jobs:
@@ -20,7 +26,7 @@ jobs:
           persist-credentials: false
       - run: bash scripts/apple-env.sh
       - name: Compile, inspect and package
-        run: bash scripts/build.sh "${{ inputs.variant }}"
+        run: bash scripts/build.sh "${{ inputs.variant }}" "${{ inputs.arm_arch }}"
       - uses: actions/upload-artifact@v6
         with:
           name: AWAI-${{ inputs.variant }}

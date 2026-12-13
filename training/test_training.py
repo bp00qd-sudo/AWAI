@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import data_pipeline as dp
 from compare import compare
-from smoke import checked_bundle, encoded
+from smoke import MODELS, checked_bundle, encoded
 
 
 def row(subject="math", q="求函数的最大值", key="a"):
@@ -97,6 +97,10 @@ class DataChecks(unittest.TestCase):
             compare(cases[1:])
         with self.assertRaises(ValueError):
             compare(cases + cases)
+
+    def test_model_catalog(self):
+        self.assertEqual(set(MODELS), {"qwen25", "qwen3", "qwen35", "mnn"})
+        self.assertIn("Qwen3.5", MODELS["qwen35"])
 
 
 if __name__ == "__main__":

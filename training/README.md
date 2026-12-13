@@ -34,16 +34,18 @@ python training/data_pipeline.py prepare --train training/data/labeled.jsonl --d
 只上传脚本和已通过审核的 `bundle`，保留目录结构。先选择 GPU 并检查现有环境。下列命令在 Colab 的终端运行。
 
 ```bash
-python training/smoke.py --check
+python training/smoke.py --check --verify-model --model qwen35
 python -m pip check
 ```
 
-保留现有 CUDA 和 PyTorch。按检查结果仅补装缺少或不兼容的包，例如 `python -m pip install 'transformers>=5.24,<6' peft accelerate safetensors`，重启内核后复查。脚本在通过检查后先用 `pip list --format=freeze` 固化环境，再加载模型。若租卡未配好 GPU 就停止实例。
+保留现有 CUDA、PyTorch 和预装 Transformers 5.24+ 环境，**不强制安装 `transformers==5.5.0`**。按检查结果仅在需要时于隔离环境补装缺少或不兼容的包（如 `peft`、`accelerate`、`safetensors`），重启内核后复查。脚本会自动记录 `pip check` 已有冲突、`pip list --format=freeze` 快照、GPU/CUDA/Torch 与代码提交号，并在 50 步训练保存 LoRA 后立即执行 `PeftModel.from_pretrained` 重新加载验证。
 
 ```bash
 REV=$(python -c 'from huggingface_hub import model_info; print(model_info("Qwen/Qwen2.5-0.5B-Instruct").sha)')
-python training/smoke.py --train --revision "$REV" --length 2048 --bundle training/data/bundle --out training/runs/smoke-01
+python training/smoke.py --train --model qwen25 --revision "$REV" --length 2048 --bundle training/data/bundle --out training/runs/smoke-01
 ```
+
+可用 `--model` 切换 `qwen25`、`qwen3`、`qwen35`、`mnn`。数据检查阶段亦可传 `--core <SharedCore DLL/SO>` 对含 `tool_input` 的训练样本执行程序计算交叉复核。
 
 基座为原始指令模型，首次训练会下载对应权重。脚本记录提交、运行配置、数据摘要、50 次单样本更新损失、显存峰值、最多 32 条开发样本前后损失和独立适配器。训练只对回答计算损失，LoRA rank 8、alpha 16，目标 `q_proj` 和 `v_proj`，学习率 0.0001。序列上限默认 2,048 token，按样本实际长度训练。超长样本会报错，避免静默截掉答案。若表端选中其他基座，需要先适配其模板、层名和版本并重新测量。
 

@@ -30,10 +30,12 @@ int awai_db_fts5(void) { return sqlite3_compileoption_used("ENABLE_FTS5"); }
 
 /* The C++ layer serializes access, including replacement and close. */
 static sqlite3 *knowledge = NULL;
+static int knowledge_version = 0;
 
 void awai_db_deactivate(void) {
     sqlite3_close(knowledge);
     knowledge = NULL;
+    knowledge_version = 0;
 }
 
 static int kb_scalar(sqlite3 *db, const char *sql) {
@@ -47,7 +49,7 @@ static int kb_scalar(sqlite3 *db, const char *sql) {
 
 int awai_db_activate(const char *path) {
     sqlite3 *db = NULL;
-    int count;
+    int count, version;
     if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
                         NULL) != SQLITE_OK) goto fail;
     sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
@@ -56,29 +58,40 @@ int awai_db_activate(const char *path) {
     if (sqlite3_exec(db, "PRAGMA query_only=ON; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;",
                      NULL, NULL, NULL) != SQLITE_OK ||
         sqlite3_db_readonly(db, "main") != 1 ||
-        kb_scalar(db, "PRAGMA application_id") != 0x41574149 ||
-        kb_scalar(db, "PRAGMA user_version") != 1 ||
+        kb_scalar(db, "PRAGMA application_id") != 0x41574149)
+        goto fail;
+    version = kb_scalar(db, "PRAGMA user_version");
+    if ((version != 1 && version != 2) ||
         kb_scalar(db, "SELECT count(*) FROM cards WHERE cards MATCH '数学'") < 0)
+        goto fail;
+    if (version == 2 && kb_scalar(db, "SELECT count(chapter) FROM cards WHERE rowid=0") < 0)
         goto fail;
     count = kb_scalar(db, "SELECT count(*) FROM cards_content");
     if (count <= 0) goto fail;
     awai_db_deactivate();
     knowledge = db;
+    knowledge_version = version;
     return count;
 fail:
     sqlite3_close(db);
     return -1;
 }
 
-int awai_db_query(const char *subject, const char *match, AwaiCard *output) {
+int awai_db_query(const char *subject, const char *chapter, const char *match, AwaiCard *output) {
     if (!knowledge) return 0;
+    const char *chap = chapter ? chapter : "";
+    if (knowledge_version == 1 && *chap) return 0;
     sqlite3_stmt *q = NULL;
     int n=0;
-    int rc=sqlite3_prepare_v2(knowledge,
-        "SELECT rowid, bm25(cards), body FROM cards WHERE cards MATCH ?1 "
-        "AND (?2='general' OR subject=?2) ORDER BY 2,rowid LIMIT 3", -1, &q, NULL);
+    const char *sql = knowledge_version == 2
+        ? "SELECT rowid, bm25(cards), body, chapter FROM cards WHERE cards MATCH ?1 "
+          "AND (?2='general' OR subject=?2) AND (?3='' OR chapter=?3) ORDER BY 2,rowid LIMIT 3"
+        : "SELECT rowid, bm25(cards), body FROM cards WHERE cards MATCH ?1 "
+          "AND (?2='general' OR subject=?2) ORDER BY 2,rowid LIMIT 3";
+    int rc=sqlite3_prepare_v2(knowledge, sql, -1, &q, NULL);
     if (rc!=SQLITE_OK || sqlite3_bind_text(q,1,match,-1,SQLITE_STATIC)!=SQLITE_OK ||
-        sqlite3_bind_text(q,2,subject,-1,SQLITE_STATIC)!=SQLITE_OK) goto fail;
+        sqlite3_bind_text(q,2,subject,-1,SQLITE_STATIC)!=SQLITE_OK ||
+        (knowledge_version == 2 && sqlite3_bind_text(q,3,chap,-1,SQLITE_STATIC)!=SQLITE_OK)) goto fail;
     while ((rc=sqlite3_step(q))==SQLITE_ROW && n<3) {
         const unsigned char *body=sqlite3_column_text(q,2);
         int len=sqlite3_column_bytes(q,2);
@@ -86,7 +99,17 @@ int awai_db_query(const char *subject, const char *match, AwaiCard *output) {
         output[n].hit.row=sqlite3_column_int(q,0);
         output[n].hit.score=sqlite3_column_double(q,1);
         memcpy(output[n].text,body,len);
-        output[n++].text[len]=0;
+        output[n].text[len]=0;
+        output[n].chapter[0]=0;
+        if (knowledge_version == 2) {
+            const unsigned char *ch=sqlite3_column_text(q,3);
+            int clen=sqlite3_column_bytes(q,3);
+            if (ch && clen>0 && clen<=128 && !memchr(ch,0,clen)) {
+                memcpy(output[n].chapter,ch,clen);
+                output[n].chapter[clen]=0;
+            }
+        }
+        ++n;
     }
     if (rc!=SQLITE_DONE) goto fail;
     sqlite3_finalize(q);

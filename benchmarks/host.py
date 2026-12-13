@@ -10,7 +10,7 @@ I, S, P, B = c.c_int32, c.c_char_p, c.c_void_p, c.c_bool
 class Metrics(c.Structure):
     _fields_ = [(k, I) for k in ("input_count", "generated", "cached", "processed", "threads")]
     _fields_ += [("available_min", c.c_uint64), ("prefill_ms", c.c_double), ("eval_ms", c.c_double),
-                 ("thinking", B), ("forced_end", B)]
+                 ("thinking", B), ("forced_end", B), ("loop_detected", B)]
 
 
 def bind(lib, name, result, *args):
@@ -58,10 +58,20 @@ class Engine:
         self.step = bind(lib, "awai_step", I, P, I, B)
         self.stats = bind(lib, "awai_stats", Metrics, P)
         self.answer = bind(lib, "awai_answer", S, P)
+        self.set_lora = bind(lib, "awai_set_lora", B, P, I, c.c_float)
+        self.has_lora = bind(lib, "awai_has_lora", B, P)
         self.ctx = bind(lib, "awai_open", P, S, I, I, I)(
             str(args.model.resolve()).encode(), args.ctx, args.kv, args.threads)
         if not self.ctx:
             raise RuntimeError(self.error().decode(errors="replace"))
+        lora = getattr(args, "lora", None)
+        if lora:
+            scale = float(getattr(args, "lora_scale", 1.0))
+            with Path(lora).open("rb") as f:
+                if not self.set_lora(self.ctx, f.fileno(), scale) or not self.has_lora(self.ctx):
+                    msg = self.error().decode(errors="replace")
+                    self.close(self.ctx)
+                    raise RuntimeError(msg or "LoRA attach failed")
 
     def generate(self, instruction, text):
         args = self.opts
@@ -87,5 +97,5 @@ class Engine:
         metrics = {k: getattr(stats, k) for k, _ in stats._fields_ if k != "available_min"}
         answer = self.answer(self.ctx).decode(errors="replace").strip()
         complete = state == 1 and not stats.thinking and answer
-        status = "timeout" if timed_out else ("complete" if complete else "incomplete")
+        status = "timeout" if timed_out else ("loop_stopped" if state == 3 else ("complete" if complete else "incomplete"))
         return dict(status=status, answer=answer, metrics=metrics, tool="engine")

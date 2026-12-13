@@ -32,6 +32,10 @@ class EvaluationTests(unittest.TestCase):
         for answer, expected in (("3.21 N",1),("3.211 N",0),("3.2 J",0),("3.2",0),("NaN N",0)):
             self.assertEqual(grade(row, dict(status="complete", answer=answer)),expected)
         self.assertEqual(grade(row, dict(status="timeout", answer="3.2 N")),0)
+        self.assertEqual(grade({"kind":"numeric","answer":20,"atol":0,"unit":""},
+                               dict(status="complete", tool="combination", answer="组合数 C(6,3)=20")), 1)
+        self.assertEqual(grade({"kind":"numeric","answer":0.1,"atol":1e-6,"unit":"mol/L"},
+                               dict(status="complete", tool="dilution", answer="溶质守恒 c₁V₁=c₂V₂，c₂=0.1 mol/L")), 1)
 
     def test_choice(self):
         for answer, expected in (("A.7",1),("A.8",0),("A.7 B.8",0),("B.8",0)):

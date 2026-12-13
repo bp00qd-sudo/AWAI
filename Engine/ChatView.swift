@@ -24,30 +24,90 @@ private enum Subject: String, CaseIterable, Codable {
         case .general: return "日常对话与通用问答。无法离线核实的信息要说明。"
         }
     }
-    var operations: [String:String] {
-        switch self {
-        case .math: return ["calc":"x^2-5x+6=0"]
-        case .physics: return ["force":"m=2,a=3,F=?", "current":"U=12,R=3,I=?", "energy":"m=2,v=3,Ek=?"]
-        case .chemistry: return ["balance":"Fe+O2=Fe2O3","mass":"CaCO3"]
-        case .biology: return ["cross":"Aa*Aa"]
-        case .general: return [:]
-        }
-    }
-
     func toolPrompt(_ text: String) -> String {
-        let forms = operations.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator:" 或 ")
-        return "仅输出工具调用。可用格式 \(forms)。依据题目替换参数。物理使用国际单位。不能确定请输出 none。题目\n\(text)"
+        let schema: String
+        switch self {
+        case .math:
+            schema = #"{"tool":"calc","input":"x^2-5x+6=0"}、{"tool":"deriv","input":"2x^3-3x"}、{"tool":"sys","input":"2x+y=7;x-y=2"}、{"tool":"seq","kind":"ap","a1":2,"step":3,"n":5}、{"tool":"prob","op":"C","n":6,"k":3}、{"tool":"ellipse","a":5,"b":3}"#
+        case .physics:
+            schema = #"{"tool":"force","m":2,"a":3}、{"tool":"ohm","U":12,"R":3}、{"tool":"energy","m":2,"v":3}、{"tool":"circuit","mode":"parallel","R1":3,"R2":6,"U":12}、{"tool":"horizontal","v0":3,"h":20,"g":10}、{"tool":"incline","theta":30,"mu":0,"g":10}、{"tool":"closed","E":12,"r":1,"R":5}、{"tool":"lorentz","m":1,"v":4,"q":2,"B":1}"#
+        case .chemistry:
+            schema = #"{"tool":"balance","eq":"Fe+O2=Fe2O3"}、{"tool":"mass","formula":"CaCO3"}、{"tool":"moles","m":9,"M":18}、{"tool":"dilute","c1":0.4,"V1":25,"V2":100}、{"tool":"stp","n":0.5}"#
+        case .biology:
+            schema = #"{"tool":"cross","p1":"Aa","p2":"Aa"}、{"tool":"dihybrid","p1":"AaBb","p2":"AaBb"}、{"tool":"capture","M":50,"n":40,"m":10}、{"tool":"transfer","prev":1000,"next":150}"#
+        case .general:
+            schema = #"{"tool":"none"}"#
+        }
+        return #"仅输出一行 JSON 工具调用，不要附加文字。示例："# + schema + #"。物理使用国际单位。不能确定请输出 {"tool":"none"}。题目"# + "\n\(text)"
     }
 
-    func evaluate(_ call: String) throws -> String {
-        let parts = call.split(separator:":",maxSplits:1)
-        guard parts.count == 2, operations[String(parts[0])] != nil,
-              parts[1].utf8.count <= 256 else { throw TransferIssue("未识别出可计算的问题，请改用自由问答。") }
-        let input = (parts[0] == "mass" ? "摩尔质量:" : "") + String(parts[1])
-        let json = Lab.decode(awai_solve(rawValue,input))
+    func evaluate(_ call: String) throws -> (input: String, answer: String, jsonValid: Bool) {
+        guard let data = call.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let obj = raw as? [String: Any],
+              let tool = obj["tool"] as? String else {
+            throw TransferIssue("模型输出不是有效 JSON，请改用学科工具手动输入。")
+        }
+        func num(_ key: String) throws -> String {
+            guard let n = obj[key] as? NSNumber, !(obj[key] is Bool), n.doubleValue.isFinite else {
+                throw TransferIssue("参数 \(key) 无效，请核对。")
+            }
+            return String(format: "%.12g", n.doubleValue)
+        }
+        func str(_ key: String) throws -> String {
+            guard let s = obj[key] as? String, !s.isEmpty, s.utf8.count <= 256 else {
+                throw TransferIssue("参数 \(key) 缺失或过长。")
+            }
+            return s
+        }
+        if tool == "none" {
+            throw TransferIssue("模型未识别出可确定求解的公式，请改用自由问答或学科工具。")
+        }
+        let input: String
+        switch (self, tool) {
+        case (.math, "calc"): input = try str("input")
+        case (.math, "deriv"): input = "求导:" + (try str("input"))
+        case (.math, "sys"): input = "方程组:" + (try str("input"))
+        case (.math, "seq"):
+            let kind = try str("kind")
+            let tag = kind == "ap" ? "等差" : "等比"
+            let stepKey = kind == "ap" ? "d" : "q"
+            input = "\(tag):a1=\(try num("a1")),\(stepKey)=\(try num("step")),n=\(try num("n"))"
+        case (.math, "prob"):
+            let op = try str("op")
+            input = "\(op)(\(try num("n")),\(try num("k")))"
+        case (.math, "ellipse"):
+            input = "椭圆:a=\(try num("a")),b=\(try num("b"))"
+        case (.physics, "force"): input = "m=\(try num("m")),a=\(try num("a")),F=?"
+        case (.physics, "ohm"): input = "U=\(try num("U")),R=\(try num("R")),I=?"
+        case (.physics, "energy"): input = "m=\(try num("m")),v=\(try num("v")),Ek=?"
+        case (.physics, "circuit"):
+            let m = try str("mode") == "parallel" ? "并联" : "串联"
+            input = "\(m):R1=\(try num("R1")),R2=\(try num("R2")),U=\(try num("U"))"
+        case (.physics, "horizontal"):
+            input = "平抛:v0=\(try num("v0")),h=\(try num("h")),g=\(try num("g"))"
+        case (.physics, "incline"):
+            input = "斜面:theta=\(try num("theta")),mu=\(try num("mu")),g=\(try num("g"))"
+        case (.physics, "closed"):
+            input = "闭合电路:E=\(try num("E")),r=\(try num("r")),R=\(try num("R"))"
+        case (.physics, "lorentz"):
+            input = "洛伦兹:m=\(try num("m")),v=\(try num("v")),q=\(try num("q")),B=\(try num("B"))"
+        case (.chemistry, "balance"): input = "配平:" + (try str("eq"))
+        case (.chemistry, "mass"): input = "摩尔质量:" + (try str("formula"))
+        case (.chemistry, "moles"): input = "物质的量:m=\(try num("m")),M=\(try num("M"))"
+        case (.chemistry, "dilute"): input = "稀释:c1=\(try num("c1")),V1=\(try num("V1")),V2=\(try num("V2"))"
+        case (.chemistry, "stp"): input = "标况:n=\(try num("n"))"
+        case (.biology, "cross"): input = "\(try str("p1"))*\(try str("p2"))"
+        case (.biology, "dihybrid"): input = "\(try str("p1"))*\(try str("p2"))"
+        case (.biology, "capture"): input = "标记重捕:M=\(try num("M")),n=\(try num("n")),m=\(try num("m"))"
+        case (.biology, "transfer"): input = "能量传递:前=\(try num("prev")),后=\(try num("next"))"
+        default:
+            throw TransferIssue("未知工具 \(tool)，请改用学科工具手动输入。")
+        }
+        let json = Lab.decode(awai_solve(rawValue, input))
         guard json["ok"] as? Bool == true, let result = json["answer"] as? String,
-              !result.isEmpty else { throw TransferIssue("请检查模型提取的参数，或在学科工具中手动输入。") }
-        return "提取式 \(input)\n\(result)"
+              !result.isEmpty else { throw TransferIssue("请检查模型提取的参数（\(input)），或在学科工具中手动输入。") }
+        return (input, "提取式 \(input)\n\(result)", true)
     }
 }
 
@@ -98,7 +158,7 @@ private struct LocalModel: Decodable, Identifiable {
     var installed: Bool { (try? TransferSpec.byteCount(url)) == size }
     var sampling: Int32 { family == "qwen35" ? 2 : (family == "qwen3" ? 1 : 0) }
 
-    func format(_ input: String, subject: Subject, deep: Bool, previous: Turn? = nil,
+    func format(_ input: String, subject: Subject, deep: Bool, history: [Turn] = [],
                 knowledge: Bool = false, benchmark: Bool = false) -> String {
         func plain(_ s: String) -> String {
             s.replacingOccurrences(of: "<|", with: "＜|")
@@ -108,9 +168,9 @@ private struct LocalModel: Decodable, Identifiable {
         var instruction = "请用中文简答，先给结论。条件不足请说明。"
         if !benchmark { instruction += subject.prompt }
         var prompt = "<|im_start|>system\n\(instruction)<|im_end|>\n"
-        if let previous {
-            prompt += "<|im_start|>user\n\(plain(previous.question))<|im_end|>\n"
-            prompt += "<|im_start|>assistant\n\(plain(previous.answer))<|im_end|>\n"
+        for turn in history {
+            prompt += "<|im_start|>user\n\(plain(turn.question))<|im_end|>\n"
+            prompt += "<|im_start|>assistant\n\(plain(turn.answer))<|im_end|>\n"
         }
         var context = ""
         if knowledge && subject != .general {
@@ -183,12 +243,13 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
     @Published private(set) var saved = Request.readAll()
     @Published private(set) var thinking = false
     @Published private(set) var testing = false
+    @Published private(set) var lastToolSummary = ""
     private let worker = DispatchQueue(label: "AWAI.decode", qos: .userInitiated)
     private let lock = NSLock()
     private var pause = false, finish = false
     private var engine: OpaquePointer?
     private var loaded = ""
-    private var previous: [Subject:Turn] = [:]
+    private var previous: [Subject:[Turn]] = [:]
     private let log = ProbeLog.shared
     private var thermal: ProcessInfo.ThermalState { ProcessInfo.processInfo.thermalState }
     private var shouldPause: Bool { lock.withLock { pause } }
@@ -203,12 +264,14 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         saved.removeValue(forKey:subject)?.clear()
         output = ""
         status = ""
+        lastToolSummary = ""
         worker.async { self.previous[subject] = nil }
     }
     func clearDisplay() {
         guard !busy else { return }
         output = ""
         status = ""
+        lastToolSummary = ""
         worker.async {
             if let ptr = self.engine, !awai_set_lora(ptr,-1,0) { self.release() }
         }
@@ -326,9 +389,10 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             throw TransferIssue("已暂停题目的适配器不匹配。")
         }
         if !isTest && !resuming {
-            var turn = previous[r.subject]
-            if turn?.modelSHA != r.sha || turn?.adapter != r.adapter { turn = nil }
-            r.prompt = model.format(r.question,subject:r.subject,deep:r.sampling != 0,previous:turn,knowledge:knowledge)
+            let maxTurns = (r.subject == .general && r.context >= 1024) ? 3 : 1
+            let turns = (previous[r.subject] ?? []).filter { $0.modelSHA == r.sha && $0.adapter == r.adapter }
+            r.prompt = model.format(r.question, subject:r.subject, deep:r.sampling != 0,
+                                    history:Array(turns.suffix(maxTurns)), knowledge:knowledge)
         }
         guard !shouldPause && thermal != .critical else { throw TransferIssue("已暂停") }
         let result = r.tokens.withUnsafeBufferPointer { ids in
@@ -372,6 +436,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             }
             if code == 1 { outcome = "eog"; break }
             if code == 2 { outcome = "truncated"; break }
+            if code == 3 { outcome = "loop_stopped"; break }
         }
         if code == 0 {
             if thermal == .critical { outcome = "critical" }
@@ -379,7 +444,8 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             else { outcome = "timeout" }
         }
         let complete = code == 1 && !stats.thinking && !r.answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
-        publish((complete ? "已完成" : (code == 0 ? "已暂停" : "未获得完整回答")) + adapterStatus, answer:r.answer)
+        let headline = complete ? "已完成" : (code == 0 ? "已暂停" : (code == 3 ? "检测到重复循环，已停止" : "未获得完整回答"))
+        publish(headline + adapterStatus, answer:r.answer)
         let seconds = now - start
         var details: [String:Any] = [
             "seconds":seconds, "complete":complete, "outcome":outcome, "model_sha256":model.sha256,
@@ -387,6 +453,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             "cached":stats.cached, "expected_warm":warm, "restored":restored,
             "ctx":r.context, "threads":stats.threads, "reduced_threads":reduced,
             "kv":r.kv, "sampling":r.sampling, "forced_end":stats.forced_end,
+            "loop_detected":stats.loop_detected,
             "available_min":stats.available_min, "stats":Lab.stats(),
             "prefill_ms":stats.prefill_ms, "eval_ms":stats.eval_ms
         ]
@@ -406,8 +473,13 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         } else {
             r.clear()
             if complete {
-                previous[r.subject] = Turn(question:String(r.question.prefix(90)), answer:String(r.answer.prefix(90)),
-                                           modelSHA:r.sha, adapter:r.adapter)
+                let entry = Turn(question:String(r.question.prefix(90)), answer:String(r.answer.prefix(90)),
+                                 modelSHA:r.sha, adapter:r.adapter)
+                var turns = (previous[r.subject] ?? []).filter { $0.modelSHA == r.sha && $0.adapter == r.adapter }
+                turns.append(entry)
+                let cap = r.subject == .general ? 3 : 1
+                if turns.count > cap { turns = Array(turns.suffix(cap)) }
+                previous[r.subject] = turns
             }
         }
         return (outcome, details)
@@ -420,6 +492,7 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
         testing = test
         status = "准备中…"
         output = ""
+        lastToolSummary = ""
         worker.async {
             do {
                 try job()
@@ -466,27 +539,179 @@ private final class ChatRunner: ObservableObject, @unchecked Sendable {
             do {
                 let prompt = model.format(subject.toolPrompt(question),subject:subject,deep:false,benchmark:true)
                 let r = Request(subject:subject,question:question,sha:model.sha256,prompt:prompt,
-                                context:context,sampling:0,kv:kv,threads:threads,limit:64)
+                                context:context,sampling:0,kv:kv,threads:threads,limit:96)
                 let ptr = try self.load(model,r)
                 if awai_has_lora(ptr) && !awai_set_lora(ptr,-1,0) { throw self.error }
-                guard awai_start(ptr,prompt,64,0,false,nil,0),
+                guard awai_start(ptr,prompt,96,0,false,nil,0),
                       awai_tool_grammar(ptr,subject.rawValue) else { throw self.error }
                 let start = self.now
                 var code: Int32 = 0
-                self.publish("正在提取计算参数…")
+                self.publish("正在提取 JSON 参数…")
                 while code == 0 && !self.shouldPause && self.thermal != .critical && self.now - start < 20 {
                     code = awai_step(ptr,self.thermal == .serious ? 1 : threads,false)
                 }
                 guard code >= 0 else { throw self.error }
                 guard code == 1 else { throw TransferIssue("提取未完成，请重试或使用学科工具。") }
-                let reply = try subject.evaluate(String(cString:awai_answer(ptr)))
-                self.publish("请核对提取式及单位", answer:reply)
+                let rawJSON = String(cString:awai_answer(ptr))
+                let reply = try subject.evaluate(rawJSON)
+                DispatchQueue.main.sync { self.lastToolSummary = reply.answer }
+                self.publish("已通过 C++ 确定性求解，请核对提取式及单位", answer:reply.answer)
                 self.log.write(item:item,status:"completed",details:["seconds":self.now - start,
-                    "generated":awai_stats(ptr).generated,"sha256":model.sha256])
+                    "generated":awai_stats(ptr).generated,"sha256":model.sha256,
+                    "json_valid":reply.jsonValid,"tool_input":reply.input])
             } catch {
                 self.log.write(item:item,status:"failed",details:["error":error.localizedDescription])
                 throw error
             }
+        }
+    }
+
+    func modeSwitchBenchmark(model:LocalModel, context:Int32, kv:Int32, threads:Int32, useLoRA:Bool) {
+        launch(test:true) {
+            self.log.newRun()
+            self.release()
+            let dummy = Request(subject:.math, question:"switch", sha:model.sha256, prompt:"",
+                                context:context, sampling:0, kv:kv, threads:threads, limit:16)
+            let ptr = try self.load(model, dummy)
+            var pairs: [(Subject, Subject)] = []
+            for src in Subject.allCases {
+                for dst in Subject.allCases where src != dst {
+                    pairs.append((src, dst))
+                }
+            }
+            var index = 0, passed = 0
+            var maxSeconds = 0.0
+            for round in 1...5 {
+                for (src, dst) in pairs {
+                    if self.shouldPause || self.thermal == .critical { throw TransferIssue("切换测试已中断") }
+                    index += 1
+                    let item = String(format:"SW%03d", index)
+                    self.log.write(item:item, status:"started", details:["from":src.rawValue,"to":dst.rawValue,"round":round])
+                    let t0 = self.now
+                    var loraActive = false
+                    do {
+                        if awai_has_lora(ptr) && !awai_set_lora(ptr, -1, 0) { throw self.error }
+                        if useLoRA && dst != .general, let entry = try? AdapterSpec.match(model, dst) {
+                            try self.bind(entry, on:ptr)
+                            loraActive = true
+                        }
+                        if dst != .general { _ = Lab.decode(awai_search(dst.rawValue, "函数")) }
+                        let prompt = model.format("简述核心定义。", subject:dst, deep:false, knowledge:false)
+                        guard awai_start(ptr, prompt, 16, 0, false, nil, 0) else { throw self.error }
+                        let elapsed = self.now - t0
+                        maxSeconds = max(maxSeconds, elapsed)
+                        let ok = elapsed <= 5.0
+                        if ok { passed += 1 }
+                        self.log.write(item:item, status:"completed", details:[
+                            "from":src.rawValue, "to":dst.rawValue, "round":round,
+                            "seconds":elapsed, "within_5s":ok, "lora_active":loraActive,
+                            "available_min":awai_stats(ptr).available_min
+                        ])
+                        if index % 5 == 0 {
+                            self.publish(String(format:"切换 %d / 100 · 最长 %.2f 秒", index, maxSeconds))
+                        }
+                    } catch {
+                        self.log.write(item:item, status:"failed", details:[
+                            "from":src.rawValue, "to":dst.rawValue, "error":error.localizedDescription
+                        ])
+                        throw error
+                    }
+                }
+            }
+            self.publish(String(format:"100 次切换完成 · 最长 %.2f 秒 · 达标 %d/100", maxSeconds, passed))
+        }
+    }
+
+    func recoveryBenchmark(model:LocalModel, context:Int32, kv:Int32, threads:Int32) {
+        launch(test:true) {
+            let questions:[BenchQuestion] = try resource("benchmark")
+            let subset = Array(questions.prefix(10))
+            guard subset.count == 10 else { throw TransferIssue("测试题集不完整") }
+            self.log.newRun()
+            self.release()
+            let dummy = Request(subject:.math, question:"recovery", sha:model.sha256, prompt:"",
+                                context:context, sampling:0, kv:kv, threads:threads, limit:32)
+            let ptr = try self.load(model, dummy)
+            func decodeTokens(_ prompt:String, resume:[Int32], target:Int, snapshotPath:String?,
+                              restorePath:String?) throws -> (ids:[Int32], text:String, saved:Bool, restored:Bool) {
+                let okStart = resume.withUnsafeBufferPointer { buf in
+                    awai_start(ptr, prompt, 32, 0, false, buf.baseAddress, Int32(buf.count))
+                }
+                guard okStart else { throw self.error }
+                var didRestore = false
+                if let restorePath { didRestore = awai_restore(ptr, restorePath) }
+                var code: Int32 = 0
+                while code == 0 && !self.shouldPause && self.thermal != .critical {
+                    let s = awai_stats(ptr)
+                    if Int(s.generated) >= target { break }
+                    code = awai_step(ptr, self.thermal == .serious ? 1 : threads, false)
+                    guard code >= 0 else { throw self.error }
+                }
+                let s = awai_stats(ptr)
+                let count = Int(s.generated)
+                let ids: [Int32] = count > 0 ? (awai_output(ptr).map { Array(UnsafeBufferPointer(start:$0, count:count)) } ?? []) : []
+                let text = String(validatingUTF8: awai_answer(ptr)) ?? ""
+                var didSave = false
+                if let snapshotPath, code == 0 {
+                    didSave = awai_save(ptr, snapshotPath)
+                }
+                return (ids, text, didSave, didRestore)
+            }
+            var checkIndex = 0, lightOK = 0, binMatch = 0, binSkip = 0, binDiverge = 0
+            let snapURL = FileManager.default.temporaryDirectory.appendingPathComponent("awai-rc-\(UUID().uuidString).kv")
+            defer { try? FileManager.default.removeItem(at:snapURL) }
+            for q in subset {
+                if self.shouldPause || self.thermal == .critical { throw TransferIssue("恢复测试已中断") }
+                var prompt = model.format(q.text, subject:q.subject, deep:false, benchmark:true)
+                var base = try decodeTokens(prompt, resume:[], target:12, snapshotPath:nil, restorePath:nil)
+                if base.ids.count < 4 {
+                    prompt = model.format(q.text + "请简要分步说明依据。", subject:q.subject, deep:false, benchmark:true)
+                    base = try decodeTokens(prompt, resume:[], target:12, snapshotPath:nil, restorePath:nil)
+                }
+                guard !self.shouldPause && self.thermal != .critical else { throw TransferIssue("恢复测试已中断") }
+                guard base.ids.count >= 3 else { throw TransferIssue("基线输出过短，无法建立双中断点") }
+                let cuts = [max(1, min(2, base.ids.count - 2)), max(2, min(base.ids.count / 2, base.ids.count - 1))]
+                for (pt, cut) in cuts.enumerated() {
+                    checkIndex += 1
+                    let item = String(format:"RC%02d", checkIndex)
+                    self.log.write(item:item, status:"started", details:["question":q.id,"point":pt+1,"cut":cut])
+                    do {
+                        try? FileManager.default.removeItem(at:snapURL)
+                        let part = try decodeTokens(prompt, resume:[], target:cut, snapshotPath:snapURL.path, restorePath:nil)
+                        let prefixIDs = part.ids
+                        let prefixText = part.text
+                        let binStatus: String
+                        if part.saved {
+                            let binRun = try decodeTokens(prompt, resume:prefixIDs, target:base.ids.count,
+                                                          snapshotPath:nil, restorePath:snapURL.path)
+                            if binRun.restored && binRun.ids == base.ids {
+                                binStatus = "matched"; binMatch += 1
+                            } else if !binRun.restored {
+                                binStatus = "skipped"; binSkip += 1
+                            } else {
+                                binStatus = "diverged"; binDiverge += 1
+                            }
+                        } else {
+                            binStatus = "skipped"; binSkip += 1
+                        }
+                        let lightRun = try decodeTokens(prompt, resume:prefixIDs, target:base.ids.count,
+                                                        snapshotPath:nil, restorePath:nil)
+                        let preserved = lightRun.ids.starts(with:prefixIDs) && lightRun.text.hasPrefix(prefixText)
+                        if preserved { lightOK += 1 }
+                        self.log.write(item:item, status:"completed", details:[
+                            "question":q.id, "point":pt+1, "cut":cut, "baseline_tokens":base.ids.count,
+                            "binary_status":binStatus, "light_preserved":preserved,
+                            "light_exact_match":lightRun.ids == base.ids,
+                            "available_min":awai_stats(ptr).available_min
+                        ])
+                        self.publish("恢复测试 \(checkIndex)/20 · 轻量 \(lightOK) · 二进制 \(binMatch)")
+                    } catch {
+                        self.log.write(item:item, status:"failed", details:["question":q.id,"error":error.localizedDescription])
+                        throw error
+                    }
+                }
+            }
+            self.publish("恢复 20 点 · 轻量保留 \(lightOK)/20 · 二进制一致 \(binMatch)/\(20 - binSkip)（跳过 \(binSkip) · 分叉 \(binDiverge)）")
         }
     }
 
@@ -547,6 +772,8 @@ struct ChatView: View {
     @State private var threads = 2
     @State private var kv = 0
     @State private var confirmTest = false
+    @State private var confirmSwitch = false
+    @State private var confirmRecovery = false
     @State private var resourceError = ""
     private var model:LocalModel? { models.first { $0.id == modelID } }
     private var context: Int32 { Int32(model?.family == "qwen3" ? min(1024,capacity) : capacity) }
@@ -586,7 +813,16 @@ struct ChatView: View {
                 if chat.thinking { Button("现在作答") { chat.conclude() } }
                 Button(chat.testing ? "中止测试" : "暂停") { chat.stop() }
             }
-            if !chat.output.isEmpty { Text(PaperMath.display(chat.output, chemistry:subject == .chemistry)) }
+            if !chat.output.isEmpty {
+                Text(PaperMath.display(chat.output, chemistry:subject == .chemistry))
+                if !chat.busy && !chat.lastToolSummary.isEmpty, let model {
+                    Button("核验并中文讲解") {
+                        let prompt = "原题：\(question)\n本地确定性工具已给出结果：\n\(chat.lastToolSummary)\n请用中文简短核验适用条件与单位，并给出解题步骤，不要更改已核对的数值结论。"
+                        chat.ask(prompt, subject:subject, model:model, deep:false, knowledge:knowledge,
+                                 context:context, kv:Int32(kv), threads:Int32(threads), useLoRA:useLoRA)
+                    }
+                }
+            }
             if !chat.busy {
                 if let saved = chat.saved[subject] {
                     Section("上次暂停 · " + saved.subject.label) {
@@ -646,6 +882,20 @@ struct ChatView: View {
                 }
             }
         }
+        .confirmationDialog("新建一轮 100 次有向模式切换测试（20 种切换×5），现有日志请先导出。",isPresented:$confirmSwitch) {
+            Button("开始切换测试") {
+                if let model {
+                    chat.modeSwitchBenchmark(model:model,context:context,kv:Int32(kv),threads:Int32(threads),useLoRA:useLoRA)
+                }
+            }
+        }
+        .confirmationDialog("新建一轮 20 点恢复一致性测试（10 题×2 中断点），现有日志请先导出。",isPresented:$confirmRecovery) {
+            Button("开始恢复测试") {
+                if let model {
+                    chat.recoveryBenchmark(model:model,context:context,kv:Int32(kv),threads:Int32(threads))
+                }
+            }
+        }
     }
 
     @ViewBuilder private func editor(_ model: LocalModel) -> some View {
@@ -698,6 +948,8 @@ struct ChatView: View {
                 Text("Q8 + FA").tag(2)
             }
             Button("基准测试 · 40 题") { confirmTest = true }
+            Button("模式切换 · 100 次") { confirmSwitch = true }
+            Button("恢复一致性 · 20 点") { confirmRecovery = true }
         }
     }
 }

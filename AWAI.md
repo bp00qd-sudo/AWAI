@@ -1,268 +1,152 @@
-# AWAI — Apple Watch S10 全离线 AI 助手实施计划（v5 审核修订版）
+# AWAI v7.2 实施记录与 Apple Watch 真机验收
 
-**审核结论**　建议先在 Apple Watch Series 10 上验证安装、离线运行和数据回传。基准模型的仓库记录、引擎接口与 KV 缓存估算已核对。短题 P90 能否控制在 20 秒以内、连续推理时可用内存能否保持在 64 MiB 以上，仍需真机验证。
+**当前进度**　提交 [70cf00d](https://github.com/bp00qd-sudo/AWAI/commit/70cf00d0abbf0445c339117a18f41aad40596882) 已在 GitHub Actions 上生成四个未签名 IPA。Windows 已对下载的原包逐一校验。主机 CPU 已使用真实 MNN-Pocket 权重生成回答。**Apple Watch Series 10 的签名安装、离线推理、持续运行和解题效果仍待实测。** 当前没有正式学科训练结果或独立盲测成绩。
 
-项目根目录为 `F:\112233\Workplace\AWAI\`。项目名与双端显示名统一为 **AWAI**。手表端构建产物约定为 `AWAIWatch.app`，Swift 入口为 `WatchApp/AWAIApp.swift`。双端 Bundle ID 由 `project.yml` 配置，签名后核对伴侣关联。
+目标设备为 Apple Watch Series 10，按 2 GB 内存、64 GB 存储、watchOS 27.2.1 规划，以 P1 记录为准。个人侧载，无需 App Store。Windows 和 iPhone 用于安装、更新、导入资源和取回日志。模型权重、检索库、计算工具和作答逻辑均在表内，设计目标是准备完毕后断网、断开手机仍能答题。
 
-## 1. 审核结果与阶段安排
+## 1. 已交付内容和首次运行
 
-原计划将近期范围限定在步骤 1、2a 和 2b。步骤 3、4 仍暂缓。本版保留 v5 补充条款的测试门槛，统一以下验收规则。
+### 四个安装包
 
-| 原稿问题 | 修订后的判定 |
-| --- | --- |
-| P8 要跨日观察，步骤 1 摘要却要求全部跑完 | 第 0 天建档即可进入并行观察，实际过期与恢复另行结项 |
-| 对静态库和 App 目录直接运行 `vtool` | 对 Watch 可执行文件运行 `vtool`，对静态归档成员运行 `otool` |
-| 生命周期图只按状态文件大小判断能否保存 | 保存与恢复分别估算额外峰值，预算不足时只保留轻量路径 |
-| 40 题协议中的时延样本与稳定性样本容易混淆 | 时延取全部 30 道短题的第 27 个值，稳定性看最后 30 道混合题 |
-| 清单缺少 Windows 端校验脚本，步骤 2b 缺少最终复验 | 补入 `tools/verify_exports.py`，入选配置须按步骤 2a 同一协议复验 |
+v7.2 是本技术文档与验收方案的版本。该批 IPA 的营销版本为 0.1.0，构建号为 1。以后如有新构建，用完整提交号和原包 SHA-256 区分。
 
-### 阶段与交付物
+| 文件 | 本批字节数 | 用途 |
+| --- | ---: | --- |
+| `AWAI-engine-A.ipa` | 3,452,054 | **首次使用推荐**。离线问答、学科工具、资源导入与真机测试，默认网络策略 |
+| `AWAI-engine-B.ipa` | 3,452,118 | 同一推理功能，表端增加局域网 ATS 声明 |
+| `AWAI-probe-A.ipa` | 1,450,145 | 安装、传输和学科工具诊断，默认网络策略，无模型问答 |
+| `AWAI-probe-B.ipa` | 1,450,208 | 同一诊断功能，表端增加局域网 ATS 声明 |
 
-| 步骤 | 工作与交付证据 | 预计工期 | 通过条件或未通过处理 |
-| --- | --- | ---: | --- |
-| 1 | 构建、免费侧载、P1–P8 探针和原始 JSON 回传 | 2–4 天 | 按第 2 节验收。若 WatchBridge 与同源 iLoader 在目标系统上均失败，记录版本和错误并暂停，暂不切换付费路线 |
-| 2a | `Qwen2.5-0.5B-Instruct` 在表端离线答题，测试前缀缓存、时延、稳定性、内存与中断恢复 | 2–3 天 | 步骤 1 通过后开展。第 4 节门槛全部满足后进入 2b。变更参数须保留首次结果并另开实验 |
-| 2b | 比较 ARM 默认构建与优化构建，精简横测三个候选模型并导出原始数据 | 3–4 天 | 按第 5 节复验最终配置，连同 2a、2b 的原始 JSON 提交步骤 3 评审 |
-| 3（暂缓） | 单一底座、五科模板、50–200 MB 审校知识库、Swift 确定性工具（含自实现 `BigInt` 化学配平）、表端公式键盘与模板 | 7–10 天 | 另行审批。集成后复测，对输入、检索、计算和生成分别排查 |
-| 4（暂缓） | 核对 P8 结项记录。隔离开发集与 1,000 题盲测集。先在开发集做 50 步冒烟测试和 A/B 对比，冻结方案后只做一次盲评 | 7–11 天 | 训练预算上限 ¥100。相对“基线 + 工具 + 知识库”，四科均分提升不足 5.0 分则停止追加训练费用，可交付达标的未微调版 |
+A/B 只区分 Watch 端的 App Transport Security 配置。B 仅设置 `NSAllowsLocalNetworking=true`，其对目标 watchOS 的实际影响由 P7 对照。两种配置均不放开任意网络请求，均可走 iPhone 传输。四包共用应用标识，一次装一个。换包前保留原件并导出日志。
 
-**后续待定**　步骤 3 覆盖五科，步骤 4 只按四科均分判定。盲评前需明确计分的四科、权重和第五科的报告方式。当前保留原定范围与阈值。
+### 无 Mac 的构建和部署
 
-## 2. 步骤 1　构建、探针与回传
+1. 已取得上述原包时可以跳过构建。自行构建时在 [Build AWAI IPA](.github/workflows/apple.yml) 手动选择 `engine` 或 `probe`，一次生成该变体的 A、B 两包。工作流在 `xcode-27` 镜像选择 Xcode 27.2、XcodeGen 2.49.1、iOS 和 watchOS 27.2 SDK。最低部署目标为 **iOS 26.0、watchOS 27.0**。云端无需上传个人账户、证书或配对信息。先核对 GitHub 当前可用额度和账单，公开仓库标准运行器或私有仓库剩余额度可降低成本。
+2. 保留解压后的 `.ipa`、同名 `.json`、`.sha256`。Windows 在项目根目录运行以下命令，使用带 FTS5 和 SQLite 反序列化功能的 Python 3.11+。示例目录对应本批下载位置，可替换为实际目录。第二条命令下载约 192 MB 的 MNN 文本模型，按固定版本、长度和完整 SHA-256 校验。**IPA 里没有模型权重**。
 
-**通过条件**　双端免费安装并启动成功，P1–P7 完成且有可核验记录，P8 第 0 天已建档，原始 JSON 已回传并通过 Windows 端校验。P8 此时记为 `observing`。未实测的能力或缺失的关键证据不得计为通过。
+```powershell
+python tools/verify_ipa.py build/v70cf00d --revision 70cf00d0abbf0445c339117a18f41aad40596882
+python models/fetch.py mnn
+```
 
-### P1　设备与 ARM 特性
+3. 依照 [Windows 侧载与续签指南](docs/WINDOWS_SIDELOAD_GUIDE.md)，使用 Apple 设备驱动、数据线、已配对 iPhone 和社区工具 [WatchBridge](https://github.com/AdminZachary/WatchBridge/releases/tag/v0.1.8)。首次配对准备、双端开发者模式、信任提示、账户验证和重签需真人在自己的设备上完成。检查 Windows 程序来源与发布校验值。使用个人团队免费签名，先安装完整的 `engine-A`，分别在手机和手表启动。记录真实工具版本、签名结果和错误。免费途径若失败，保留现场证据，暂缓训练和付费投入。
+4. 先运行 P1、P2、P8 首次登记，测试 P6 的 50 MB 文件，再传一个 MNN GGUF。两端各预留至少两倍文件大小的临时空间。手表收到校验成功消息后，退出应用，分别关掉表端蓝牙、Wi-Fi 和蜂窝，确认断开手机，再启动问答。设 512 上下文、2 线程、F16、关闭深思与学科 LoRA。先试短题，再分别切换五种模式。记录能否离线输入、加载、生成和续答。若 engine 启动失败，用 probe 区分安装、资源或引擎问题。
 
-记录 iOS、watchOS 版本、硬件型号、架构、签名后的双端 Bundle ID 和 Team ID。目标环境为 S10 与 watchOS 27.2.1，以实机版本为准。记录 [WatchBridge](https://github.com/AdminZachary/WatchBridge) 版本、开发者模式与双端启动结果。
+[原包校验器](tools/verify_ipa.py) 在内存检查 ZIP、双端 plist、arm64 Mach-O、最低目标、依赖库、未签名状态、配对、ATS、版本、模型清单、40 题和 160 张分章节知识卡。对同一来源的校验文件只能做一致性检查，仍需确认下载来源。重签会改写二进制和标识，原包摘要只适用于重签之前。自行更换模型清单、题集或知识卡时，应复核并更新校验器锁定的资源内容摘要。
 
-用 `sysctlbyname` 读取 `hw.machine`、`hw.memsize` 和 `hw.optional.arm.` 下的 `FEAT_DotProd`、`FEAT_I8MM`、`FEAT_FP16`、`FEAT_BF16`。逐项保存返回码、长度、值和失败时的 `errno`。调用失败或长度异常记 `unknown`。只有成功读取且值为 0 时，才将对应特性记为不支持。
+## 2. 表端功能与边界
 
-### P2　构建与打包
+### 五种模式
 
-1. 使用 [GitHub Actions 的 `xcode-27` 镜像](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md)。显式选择 Xcode 并锁定 XcodeGen 版本。记录镜像版本、`xcodebuild -version` 和 `xcrun --sdk watchos --show-sdk-version`。校验选择的 watchOS 27.x SDK 与计划一致。SDK 版本和最低部署版本分别记录。
-2. `project.yml` 与 CMake 均指定 watchOS `26.0`、真机 `arm64`。CI 用 `xcrun --sdk watchos clang -target arm64-apple-watchos26.0 -E -dM - </dev/null | grep __ARM_FEATURE` 保存编译器默认 ARM 宏。
-3. 检查 `Payload/*.app/Watch/AWAIWatch.app`，从其 `Info.plist` 读取 `CFBundleExecutable`。对实际可执行文件运行 `lipo -archs` 和 `vtool -show-build`，要求仅含 `arm64`、无 `arm64_32`，平台为 `WATCHOS`，`minos` 等于 `26.0`。双端不使用 App Groups，探针 IPA 小于 5 MB。
-4. 步骤 2 增加静态库核验。在 `llama.xcframework/Info.plist` 的 `AvailableLibraries` 中选择 watchOS 真机切片，核对架构并用 `otool -l` 逐一核验归档成员的 `LC_BUILD_VERSION`。最终仍须链接 Watch App 并重复可执行文件检查。[Apple 的 vtool 手册](https://github.com/apple-oss-distributions/cctools/blob/main/man/vtool.1#L332-L340)注明该工具不支持目标文件和归档。
+「离线问答」共用一个文本底座，数学、物理、化学、生物和通用各有提示词及独立的暂停位置。计算中先暂停再切换。当前会话在通用模式（上下文 ≥ 1,024 时）保留最近 3 轮对话，四科保留最近 1 轮，题面和回答各取前 90 个字符。模型或适配器变更时不沿用不兼容的前文。通用模式支持日常中文问答，不实时检索互联网。
 
-### P3　内存与换页
+「学科工具」支持直接输入、章节过滤查知识点和数码表冠调参表单。以下范围已实现并通过主机测试。小模型生成的说明仍可能错误，公式适用条件、原始题意与最终答案须另外核对。
 
-- 对同一个 50 MB 文件做只读 `mmap`，按系统页大小首次逐页触碰，再复读同一映射。每轮前后分别记录 `task_info(TASK_EVENTS_INFO).pageins` 和 `getrusage(RUSAGE_SELF).ru_majflt` 的调用结果、计数与增量。两者在[公开 XNU 实现](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_resource.c#L1769-L1785)中可能同源。零增量保留 `0`，接口不可用填 `null`，仅凭零增量不能判定失败。
-- 同步采集 `F(t) = TASK_VM_INFO.phys_footprint`、`A(t) = os_proc_available_memory()`、`thermalState` 和电量。先设置 `WKInterfaceDevice.current().isBatteryMonitoringEnabled = true`。保留原始字节、单调时间戳、操作阶段和接口返回状态。
-
-### P4　中文全文检索
-
-在临时数据库创建 FTS5 表，插入中文词条并执行 `MATCH` 和 `bm25()` 排序。将“高中数学函数图像”和“高中 数学 函数 图像”分两行，查询“函数”，记录分词器、命中行和排序。若连续中文未命中，增加一致的索引与查询分词后复测。若缺少 FTS5，改测 FTS4 与 `matchinfo()` 计算排序。FTS4 不调用 `bm25()`。
-
-### P5　生命周期
-
-前台分段计算，观察落腕、通知遮挡、切出应用和重新抬腕时实际收到的 `scenePhase` 事件。按第 4 节状态图验证暂停、轻量检查点和重新启动后的恢复。步骤 1 用模拟计算验证流程，步骤 2a 再验证真实引擎状态。不使用 `WKExtendedRuntimeSession` 的 `self-care` 类型。
-
-### P6 与 P7　模型传输
-
-iPhone 用固定种子现场生成 50,000,000 字节的测试文件，Windows 复用相同文件。传输前核对 SHA-256。两端记录各自的时间戳、整包字节数、重试次数和校验结果。P6 由发送端计时至收到校验成功回执，P7 由手表计时至下载并校验完成。报告含排队时间的端到端耗时与平均吞吐量。
-
-| 编号 | 传输路径 | 检查点 |
+| 模式 | 可直接验证的输入 | 覆盖范围与限制 |
 | --- | --- | --- |
-| P6 | iPhone → Watch，使用 [`WCSession.transferFile`](https://developer.apple.com/documentation/watchconnectivity/wcsession/transferfile(_:metadata:)) | 会话激活后发送，[接收回调返回前同步移走文件](https://developer.apple.com/documentation/watchconnectivity/wcsessiondelegate/session(_:didreceive:))，再校验。分块传输时测中断、重复块、空间不足和损坏回退 |
-| P7 | Windows → Watch，使用[后台 URLSession](https://developer.apple.com/documentation/watchos-apps/making-background-requests) 访问局域网分发服务 | 验证后台回调、断点续传和整文件摘要。查验设备是否允许目标地址与协议。单独记录等待调度的时间和失败原因 |
+| 数学 | `求导:2x³-3x²+x-7`、`C(10,3)`、`椭圆:a=5,b=3`、`方程组:x+y+z=6;2x-y+z=3;x+2y-z=2` | 四则/开方/对数/绝对值、三角函数、实数一元一二次方程、等差等比、排列组合/二项分布/条件概率、最高十二次展开多项式求导、向量点积/模长/夹角、两点/点线距/椭圆/双曲线、整数系数二元及三元一次方程组 |
+| 物理 | `节点:E1=12,R1=2,E2=6,R2=3,R3=6`、`洛伦兹:m=1,v=4,q=2,B=1`、`碰撞:m1=2,v1=6,m2=4,v2=0` | 牛顿第二定律、欧姆定律、串并联、闭合电路、节点电压法、动能、匀变速速度与位移、平抛、重力、斜面、圆周向心力、一维弹性/非弹性碰撞、库仑力、洛伦兹力半径周期、电磁感应/切割与电场偏转 |
+| 化学 | `Fe²⁺+MnO4⁻+H⁺=Fe³⁺+Mn²⁺+H2O`、`平衡:A=2,B=1,x=0.5,a=1,b=1,c=2`、`稀释:c1=0.4,V1=25,V2=100` | 中性及带电离子/半反应精确整数配平（复核原子数与电荷守恒）、近似摩尔质量、物质的量、标况气体、浓度稀释、pH 与化学平衡三段式/转化率/K。不据此判断反应是否自发发生 |
+| 生物 | `AaBb×AaBb`、`XAXa*XAY`、`系谱:父正母正子患;母患子正`、`统计:12,14,15,15,14` | 常染色体单基因及两对独立基因杂交、伴 X 遗传、孟德尔系谱排除法、实验统计量、标记重捕、光合速率与能量传递效率 |
+| 通用 | `sqrt(16)+lg(100)` | 可直接使用数学计算，日常多轮自然语言问答需 engine 和模型 |
 
-接收与合并前按文件大小预留至少 2 倍临时空间。大文件导入测试覆盖约 491–533 MB 的模型，逐个核验来源、字节数和 SHA-256。`WCSession` 采用系统调度，不能单凭 API 名称判定实际走蓝牙或 Wi-Fi。记录无线开关和手机连接状态，无法确认物理链路时只比较两条传输路径。
+[SharedCore](SharedCore/README.md) 提供 C++17 实现与 C ABI。Windows 动态库、Linux 动态库及静态库均通过 148 项 C 单测。「提取并计算」使用固定严格 JSON GBNF 约束模型输出，经 JSON 类型与范围检查后交由确定性工具求解，并可一键触发模型「核验并中文讲解」。语法有效不能证明公式、数值或单位选对，须核对显示的提取式。通用问答、工具提取和 40 题测试使用基础模型。
 
-### P8　签名有效期与恢复
+### 图题、检索与纸面显示
 
-签名端与设备端通过 `run_id` 关联。第 0 天建档，第 5 天覆盖重签，按新描述文件实际过期时间验证失效与恢复（约第 12 天）。各节点记录描述文件到期时间、签名证书序列号和启动结果。过期观察期间记录是否发生自动续签。若提前续签或证书被吊销，不能计作自然过期恢复成功。
+- 通过 [图题编辑器](WatchApp/DiagramEditor.swift) 与 [数码表冠结构表单](WatchApp/StudyTools.swift) 录入电路、力学、数学二次方程、化学反应/平衡/稀释、生物遗传/系谱/实验统计，以及几何、函数图、电磁场、实验装置、数据表或曲线，统一生成 `QuestionDocument` 并可直转离线问答。只转录直接可见的对象、标签、连接、标值和题干给出的条件，不得补入需推导的关系或答案。当前依赖手工转录，未实现拍照识题或图像推理。
+- [知识库](knowledge/README.md) 用 SQLite 3.55.0 的 FTS5 与 BM25。独立 C 翻译单元仅包含一次合并源码，`SQLITE_API static` 隔离符号，`SQLITE_TEMP_STORE=2`，Apple 最终目标链接系统 libc++。中文相邻二元词组配合英文和数字索引，支持 `subject/chapter` 章节过滤（`user_version=2`，向下兼容 `user_version=1`）。表端优先打开外部 `Resources/awai.sqlite`，其次是包内 160 张分章节精选复习卡（每科 40 张），未指定章节且未命中时回退 12 条内置样例。学科问答开启「知识补充」后最多取首条前 120 个字符。单个汉字和跨词组合存在召回限制。
+- [PaperMath](WatchApp/PaperMath.swift) 将常见幂、分式、根式、下标、导数符号、向量、希腊字母、大小关系及部分 LaTeX 写法转换为中文纸面读法或 Unicode。例如 `x^3` 显示为“x三次方”，`1/4` 显示为“四分之一”，化学模式的 `H2O` 显示为 H₂O。保留常用单位、日期与网址。转换作用于展示文本，计算和评测继续使用原始值。当前为行内近似呈现，复杂矩阵、多行推导、任意 LaTeX 和图形排版没有完整覆盖。构建中已运行 [23 个显示用例](tests/PaperMathTests.swift)，表上换行和小字号辨认仍需观察。
 
-### 原始数据与 Windows 校验
+## 3. 推理配置、内存和恢复
 
-1. 每项测试或每题开始前先追加 `run_id`、`item_id` 和 `status: "started"`。完成后追加终态和结果。重启发现无终态的记录时标记 `interrupted_unexplained`，保留原记录并核对设备诊断信息。
-2. 离线阶段先封存原始 JSON，另存列有各文件 SHA-256 的清单。结束离线测试后恢复连接，由 Watch 通过 `WCSession.transferFile` 将 `Documents/Exports/` 中的文件发往 iPhone。iPhone 在回调返回前将文件移至 `Documents/WatchExports/`。
-3. iPhone 启用 `UIFileSharingEnabled`、`LSSupportsOpeningDocumentsInPlace`，另提供 `ShareLink`。Windows 经 Apple Devices 的“文件”面板拷出数据，用 `tools/verify_exports.py` 校验摘要、运行编号、预期题号集合、终态、重复项和总数。缺失、冲突或原因不明的中断均须列入异常清单。
+[引擎](Engine/CMakeLists.txt) 锁定 [llama.cpp bbad387c](https://github.com/ggml-org/llama.cpp/tree/bbad387cf9a58ed19722e3a14ea7bdf35331f067)。真机基线使用 arm64 CPU 静态库，关闭 GGML_NATIVE、Metal、OpenMP、BLAS、Accelerate、权重重排、动态后端、KleidiAI 和多变体编译，默认 `GGML_CPU_ARM_ARCH=""`。`Build AWAI IPA` 工作流另提供可选 `arm_arch` 实验输入，待 P1 实测确认 S10 支持的指令集后可单独构建对照并复跑基准。当前基线 A/B 包均使用默认指令集。
 
-## 3. 步骤 2　引擎构建与内存估算
+权重用只读 mmap，单序列，批次和微批次各 32，每批最多一个输出位置。可选线程 1 或 2，KV 档位为 F16 关闭 Flash Attention、F16 开启 FA、Q8_0 开启 FA。优化档须确认实际后端支持并查看加载日志。
 
-### 固定版本与构建参数
+### 四个模型家族的估算
 
-锁定 [`llama.cpp` 提交 `bbad387c`](https://github.com/ggml-org/llama.cpp/tree/bbad387cf9a58ed19722e3a14ea7bdf35331f067)。Windows 头文件语法预检的结论限于接口检查，最终以 Apple clang 编译、链接和 S10 运行结果为准。
+[清单](models/manifest.json) 固定了五个 GGUF 文件。体积为十进制 MB。下表 KV 数据区按 **512 / 1,024 / 2,048 token** 排列，单位 MiB。Qwen3 的 2,048 列仅作容量比较，表端限制为 1,024。
 
-[`GGML_BLAS` 与 `GGML_ACCELERATE` 是两个独立开关](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/ggml/CMakeLists.txt#L189-L195)，首轮同时关闭。BLAS 工作区会按需扩容，在后端存活期间保留高水位，销毁后端时释放。基线只收集 `libllama.a`、`libggml.a`、`libggml-base.a`、`libggml-cpu.a` 四个静态库，用于生成真机切片。BLAS 如需评估，另开实验。
+| 模型与量化 | 文件 MB | 全注意力层 × KV 头 × 头维 | F16 KV | Q8_0 KV |
+| --- | ---: | ---: | ---: | ---: |
+| MNN-Pocket 0.3B Q4_1 | 191.9 | 28 × 2 × 64 | 7 / 14 / 28 | 3.72 / 7.44 / 14.88 |
+| Qwen2.5 0.5B Instruct Q4_K_M | 491.4 | 24 × 2 × 64 | 6 / 12 / 24 | 3.19 / 6.38 / 12.75 |
+| Qwen3 0.6B Q4_K_M | 396.7 | 28 × 8 × 128 | 56 / 112 / 224 | 29.75 / 59.50 / 119 |
+| Qwen3.5 0.8B Q3_K_M 与 Q4_K_M | 470.2 / 532.5 | 6 × 2 × 256 | 6 / 12 / 24 | 3.19 / 6.38 / 12.75 |
 
-以下命令按一次构建编写。A 组使用默认指令集，将 `ARM_ARCH` 留空。B 组只采用 P1 确认支持且编译器验证通过的特性。`armv8.2-a+dotprod+fp16` 仅为示例，`+i8mm` 还需 `FEAT_I8MM == 1`。两组分别使用独立目录，记录真实编译命令和生效宏。
+计算量为序列长度 × 全注意力层数 × KV 头数 × 头维 × 2 × 每元素字节数，F16 为 2 字节，Q8_0 每 32 元素占 34 字节。Qwen3.5 另有约 18 MiB 的 FP32 递归状态和 1.27 MiB 卷积状态。实际峰值还受权重驻留、临时副本、计算图和输出缓冲影响。真表需记录 `KV buffer size`、`RS buffer size`、`compute buffer size`、`output buffer size` 及进程占用。2 GB 设备内存无法推出单进程预算，文件能映射也无法保证长时间稳定。
 
-```bash
-set -eu
-LLAMA_CPP_COMMIT="bbad387cf9a58ed19722e3a14ea7bdf35331f067"
-test "$(git -C llama.cpp rev-parse HEAD)" = "$LLAMA_CPP_COMMIT"
-arch="${ARM_ARCH:-}"
-build_dir="build-watchos-arm64-${arch:-default}"
+### 模式和故障处理
 
-cmake -S llama.cpp -B "$build_dir" \
-  -DCMAKE_SYSTEM_NAME=watchOS \
-  -DCMAKE_OSX_SYSROOT=watchos \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_SHARED_LIBS=OFF \
-  -DGGML_NATIVE=OFF \
-  -DGGML_OPENMP=OFF \
-  -DGGML_METAL=OFF \
-  -DGGML_BLAS=OFF \
-  -DGGML_ACCELERATE=OFF \
-  -DGGML_CPU_REPACK=OFF \
-  -DGGML_CPU_ARM_ARCH="$arch" \
-  -DLLAMA_BUILD_APP=OFF \
-  -DLLAMA_BUILD_COMMON=OFF \
-  -DLLAMA_BUILD_TESTS=OFF \
-  -DLLAMA_BUILD_EXAMPLES=OFF \
-  -DLLAMA_BUILD_TOOLS=OFF \
-  -DLLAMA_BUILD_SERVER=OFF
-cmake --build "$build_dir" --target llama --config Release --verbose
+- 快答默认 1,024 上下文，最多生成 96 token，每段计算预算 20 秒。Qwen3、Qwen3.5 支持深思，每段 60 秒，Qwen3.5 深思默认 2,048。接近上限时结束思考，为最终回答至少留 128 token。可点「现在作答」。引擎内置 token 级重复与思考循环检测：思考阶段检测到循环时自动结束思考转入作答，作答阶段检测到循环时返回状态 `3` 并安全停止。系统可能在微批次结束前挂起进程。
+- [进程可用内存](https://developer.apple.com/documentation/os/os_proc_available_memory) 按调用当刻采样。常规目标为最低余量 ≥64 MiB。低于门槛停止继续计算。热状态 serious 时降为单线程，critical 时暂停。落腕或切出前台后停止发起新批次。无后台持续计算承诺。
+- 个人问答先原子写入提示、已生成 token 和已显示文本，再发布给界面。分段到时可尝试二进制快照。快照须大于 0 且不超过 128 MiB，保存或恢复前检查余量至少为 `48 MiB + 2 × 状态大小`。需核对构建、状态版本、线程、摘要、模型和适配器身份。无可用快照时重放轻量日志。波动峰值可能漏采，序列快照对恢复采样随机状态没有保证。
+- 恢复专项与模式切换专项已内置于手表「离线问答 → 推理设置」：「恢复一致性 · 20 点」测 10 题 × 2 中断点，贪心二进制恢复目标 20/20 一致（跳过与分叉单列），轻量恢复目标 20/20 保留已显示文本；「模式切换 · 100 次」执行 20 种有向切换各 5 次，目标全部 ≤ 5.0 秒。导出后可用 `verify_exports.py --recovery` 与 `--switches` 核验。
+
+## 4. P1–P10 真机验收
+
+每轮记录应用源提交、设备和系统版本、测试时间、连接状态、起止电量、温度与操作顺序。缺证据的项目记为待验证。P8 跨日并行观察，P7 作为可选传输路径单列。P6 可用即可先进行离线答题验证。
+
+| 编号 | 在手表上执行 | 验收和证据 |
+| --- | --- | --- |
+| P1 | 设备与内存 | 核对机型、watchOS、电量、进程内存、DotProd、I8MM、FP16、BF16。系统调用失败或长度错误记 unknown，保留返回码与 errno |
+| P2 | 安装记录 | 双端分别启动。核对重签后 Bundle ID、伴侣标识、构建、变体、ATS、最低系统和 SDK。签名工具版本、iOS 和 Team ID 另行记录 |
+| P3 | 文件映射 | 有界分配最多 16 MiB，随后对同一 50,000,000 字节文件只读映射并逐页触碰两轮。比对校验和、耗时、footprint、可用内存和换页计数。pageins 与 majflt 可能同源，零增量保留，接口失败单列 |
+| P4 | 中文检索 | 查询“函数”，原文只命中预先空格分词的一行，二元分词后命中两行。查看 BM25、版本、FTS5 状态，再用四科知识卡抽查实际检索 |
+| P5 | 落腕恢复 | 20 秒模拟计算，测试落腕、通知、切出和再激活。对照 scenePhase、暂停与继续记录。另用 engine 做真实中断实验 |
+| P6 | iPhone 传输 | WatchConnectivity 发送固定 50 MB 文件，再传真实 GGUF。按整文件、32 或 64 MiB 分块，核对收件、校验、回执与含排队的端到端耗时。覆盖漏块、重传、空间不足和损坏 |
+| P7 | Windows 局域网 | 在可信私网以后台 URLSession 下载固定文件，核验 SHA-256、Range、续传、调度等待和下载耗时。对照相同机型与网络下 A/B。明文 HTTP 不提供机密性，摘要需带外核对 |
+| P8 | 续签台账 | 第 0 天登记，建议第 5 天检查并覆盖续签。[免费个人团队](https://developer.apple.com/support/compare-memberships/)通常有效 7 天，以重签后的实际描述文件到期时间为准。核对双端启动、数据保留和自然到期后的恢复。提前续签或吊销另记 |
+| P9 | 离线输入 | 手机断开、网络关闭时，用可用的键盘、手写、听写录入“已知函数的图像经过原点”。分别登记耗时、字符数和一致性。系统不提供的方式注明不可用 |
+| P10 | 持续计算 | 60 秒模拟负载，核对每秒工作量、热状态、内存、电量、暂停与恢复。需要单独完成真实模型连续测试 |
+
+P6、P7 都记录手机连接及各无线开关状态。操作系统自行选择传输链路，不能凭 API 或速度推断蓝牙或 Wi-Fi。传输测试与断网推理分开。
+
+### 日志封存和核验
+
+手表在「真机测试」选择「封存并传到手机」，恢复连接后核对 iPhone 的 `WatchExports`。用 Apple 设备文件共享将同一前缀的 JSONL 和 SHA-256 一起拷出。核验成功再新建批次。文件名中的运行编号与序号不可修改。
+
+```powershell
+python tools/verify_exports.py exports/WatchExports
+python tools/verify_exports.py exports/WatchExports/RUN_SEQUENCE.jsonl --require P1,P2,P6
+python tools/verify_exports.py exports/WatchExports/RUN_SEQUENCE.jsonl --benchmark
+python tools/verify_exports.py exports/WatchExports/RUN_SEQUENCE.jsonl --switches
+python tools/verify_exports.py exports/WatchExports/RUN_SEQUENCE.jsonl --recovery
 ```
 
-CI 缓存键包含源码提交、Xcode 与 watchOS SDK 版本、目标架构、最低部署版本、`GGML_CPU_ARM_ARCH` 和完整 CMake 参数摘要。
+第二行以本轮实际包含的项目为准。P8 状态为 `observing`，不加入 `--require`。第三行只用于独立的 40 题记录。每行含 run_id、seq、item_id、status、build、UTC、单调时间及 details。核验器检查摘要、顺序、起止状态、缺失和重复。重启后未结束的非传输项会标为 `interrupted_unexplained`。需结合设备诊断区分用户中断、系统终止和崩溃。答案及证书台账可能含个人信息，日志只在本地保留。
 
-### 步骤 2a 的基线参数
+## 5. 速度、稳定性和准确率的判定
 
-按[锁定版本的头文件](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/include/llama.h#L336-L436)初始化。以下为唯一基线，其他组合单独报告。
+### 40 题性能实验
 
-```cpp
-llama_model_params mparams = llama_model_default_params();
-mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
-mparams.use_extra_bufts = false;
-mparams.n_gpu_layers = 0;
+MNN 先验证最小链路。正式性能基线为 Qwen2.5 0.5B Q4_K_M，512 上下文、2 线程、F16 KV、关闭 FA。固定题序、模板、构建、模型摘要和解码参数。断网、断开手机、不充电，保持前台。在「离线问答」启动「基准测试 · 40 题」。全程贪心，关闭正常对话历史、知识补充、工具、深思和学科适配器。
 
-llama_context_params cparams = llama_context_default_params();
-cparams.n_ctx = 512;
-cparams.n_batch = 32;
-cparams.n_ubatch = 32;
-cparams.n_seq_max = 1;
-cparams.n_threads = 2;
-cparams.n_threads_batch = 2;
-cparams.n_outputs_max = 1;
-cparams.n_outputs_max_per_seq = 1;
-cparams.no_perf = false;
-cparams.type_k = GGML_TYPE_F16;
-cparams.type_v = GGML_TYPE_F16;
-cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-```
-
-- **输出位置**　在 `llama_decode` 前由桥接层检查每批最多请求一个输出位置。预填充只取需要的末位。内部性能计时与端到端计时分开记录。
-- **三组对照**　依次测试 F16 K/V 关闭 Flash Attention（FA）、F16 K/V 开启 FA、Q8_0 K/V 开启 FA。后两组显式设 `LLAMA_FLASH_ATTN_TYPE_ENABLED`，量化组同时把 K、V 设为 `GGML_TYPE_Q8_0`。不用 `AUTO`。除 K/V 类型和 FA 开关外，三组采用相同的模型、题目、解码策略和参数。按基线判定步骤 2a 是否通过，两个对照组分别报告。
-- **日志**　保存原始引擎输出并按实际缓冲类型提取 [`KV buffer size`](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/src/llama-kv-cache.cpp#L278-L293)、[`compute buffer size`](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/src/llama-context.cpp#L920-L933)、[`output buffer size`](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/src/llama-context.cpp#L519-L528) 和混合模型的 [`RS buffer size`](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/src/llama-memory-recurrent.cpp#L151-L175)。保留多条记录、实际参数和 mmap 日志。解析时容忍对齐空格，缺失字段填 `null`。
-
-### 模型与内存复算
-
-各组 KV 数值依次对应 **512 / 1,024 / 4,096 token**，单位为 MiB。4,096 仅用于估算。每个 token 的 KV 字节数按全注意力层数 × KV 头数 × 头维 × 2（K 与 V）× 每元素字节数计算。F16 每元素 2 字节，Q8_0 每 32 个元素占 34 字节。
-
-| 模型与文件体积 | 层 × 头 × 头维 | F16 KV | Q8_0 KV，FA 开启 | 额外状态 | CPU 计算缓冲 |
-| --- | ---: | ---: | ---: | --- | --- |
-| [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/main) Q4_K_M，491.4 MB | 24 × 2 × 64 | 6 / 12 / 48 | 3.19 / 6.38 / 25.50 | 无 | 待实测 |
-| [MNN-Pocket-0.3B](https://huggingface.co/taobao-mnn/MNN-Pocket-0.3B-GGUF/tree/main) Q4_1，191.9 MB | 28 × 2 × 64 | 7 / 14 / 56 | 3.72 / 7.44 / 29.75 | 无 | 待实测 |
-| [Qwen3-0.6B](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/tree/main) Q4_K_M，396.7 MB | 28 × 8 × 128 | 56 / 112 / 448 | 29.75 / 59.50 / 238.00 | 无 | 待实测 |
-| [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/tree/main) Q3_K_M 470.2 MB，Q4_K_M 532.5 MB | 6 × 2 × 256 | 6 / 12 / 48 | 3.19 / 6.38 / 25.50 | FP32 递归 18 MiB，卷积约 1.27 MiB | 待实测 |
-
-文件体积用十进制 MB，内存用 `1 MiB = 1,048,576 字节`。表中 KV 仅计数据区。另测权重驻留、计算图、输出缓冲、临时副本与系统开销。以 Qwen3.5 为例，4,096 token 的 Q8_0 KV 加递归和卷积状态约 44.77 MiB，若导出时完整复制一份，两份合计约 89.54 MiB。实际峰值以设备观测为准。
-
-## 4. 步骤 2a　离线问答与恢复验收
-
-### 基准文件与测试环境
-
-使用 `qwen2.5-0.5b-instruct-q4_k_m.gguf`。仓库 LFS 记录为 **491,400,032 字节**，SHA-256 为 `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`。导入后在设备端重新计算并比对。
-
-测试前固定题集、题序、模板、模型摘要、构建版本和生效参数。关闭 Wi-Fi、蜂窝和蓝牙，确认与手机断连。测试期间不插电，各题独立，统一贪心解码。记录电量与热状态，测试完成后按第 2 节封存和回传。
-
-### 40 题协议
-
-| 顺序 | 样本 | 计入短题时延 | 计入连续稳定性 |
+| 题序 | 运行方式 | 短题时延样本 | 连续稳定性样本 |
 | --- | --- | ---: | ---: |
-| 第 1–10 题 | 10 道冷前缀短题，每题重新预填充前缀 | 10 | 0 |
-| 第 11–40 题 | 20 道热前缀短题与 10 道中题按固定顺序混排，连续运行。逐题核实缓存是否命中 | 20 | 30 |
-| 合计 | 40 道独立题 | 30 | 30 |
+| Q01–Q10 | 每题重新预填充前缀 | 10 | 0 |
+| Q11–Q40 | 固定混排，20 道短题、10 道中题，尝试复用前缀 | 20 | 30 |
 
-完整输入包含系统提示、历史前缀和聊天模板。短题输入最多 128 token，输出最多 96 token。中题输入 129–320 token，输出最多 160 token。按实际送入模型的完整序列计数，缓存命中不扣减输入长度。
+- 完整输入按实际分词器统计，含系统提示和模板，缓存命中不扣减。短题 ≤128 token，输出最多 96。中题 129–320 token，输出最多 160。检查 `length_ok`、`expected_warm`、`cached` 和降线程标志。混合递归模型可能无法部分回退，实际冷预填充须单列。
+- 每题从自动提交到主线程收到完整答案计时，首题包括校验与加载。只有生成正常结束、已经退出思考且答案非空才算完整。空答、异常、超时、截断和只保存进度排在完整回答之后。30 个短题样本升序取第 27 个值，目标 **P90 ≤20.0 秒**。另报冷热分组、完整率和人工正确率。单段解码预算不等于端到端时延上限。
+- 最后 30 题连续运行目标为 **0 次崩溃、0 次 Jetsam**，常规阶段采样最低可用内存 ≥64 MiB。不能重启、补跑或替换失败题。核对系统诊断、缓存、温度、耗电及中断恢复，单凭日志校验器返回成功不足以宣告整体验收。
+- 其后依次对照 F16+FA、Q8_0+FA，再比较各模型、1/2 线程、512/1,024/2,048 上下文允许的组合。一次只改一项。若基线无法稳定运行，保留失败证据并独立测较小模型。先排除不稳定配置，在可用速度内优先比较开发集准确率。最终配置需同协议完整复验。
 
-- **时延**　用单调时钟从点击提交计到完整答案显示。若模型加载发生在提交之后，计入该题并单列加载耗时。30 道短题按耗时升序取第 27 个值，要求 **P90 ≤ 20.0 秒**。超时、空答、异常、截断和只保存进度均排在完整作答之后，保留原始耗时和结果类型。至少 27 道短题在时限内完整作答。另报冷热分组、完整率和正确率。
-- **稳定性**　连续混排 30 题须 **0 次崩溃、0 次 Jetsam**。不得重启或补跑替换失败题。原因未明的中断需结合设备记录核查，证据不足时不能判通过。主动中断用例另测。
+### 学科评测与成本
 
-### 内存门槛
+[Windows 和 Linux 批测](benchmarks/README.md) 记录输入集、模型和配置摘要、逐题时延、生成结果及分数。主机 CPU 已通过真实 MNN 推理流程测试，覆盖生成、前缀复用、贪心快照、工具语法和合成 LoRA 装卸等路径。随附的 5 条样例和表端 40 题均用于功能与性能核验。**当前没有可报告的高考正确率。**
 
-`A` 取 [`os_proc_available_memory()`](https://developer.apple.com/documentation/os/os_proc_available_memory) 实时返回的可用字节。记录模型加载与初始化峰值，以及微批次边界、分配、读写和释放前后的观测值。采样最低值可能遗漏瞬时低点，以下阈值用于筛选配置，不能保证系统不会终止进程。
+正式盲测共 1,200 题。数学、物理、化学、生物各 250 题，每科至少 50 道结构化图题、75 道新题或独立复核变式，允许重叠。通用另设 200 题。按题源和变式族与训练集、开发集隔离。图面转录须人工复核，自动近重复筛查无法证明独立性。选择题要求选项集合完全一致，数值题按预设绝对容差和单位评分，主观题按量规人工打分。未完成和失败计零，人工评审未齐不发布总分。四科百分制等权平均，通用独立展示。冻结方案后只按预登记配置盲评一次。
 
-| 时段 | 门槛 | 处理方式 |
-| --- | --- | --- |
-| 常规预填充、解码、轻量检查点和切题 | `min(A) ≥ 64 MiB` | 低于下限时停止发起新批次并记录失败 |
-| 二进制保存或恢复前 | `A_pre ≥ max(64 MiB, 32 MiB + 本次额外峰值预算)` | 保存与读取分别估算，计入状态缓冲、引擎临时数组、桥接复制与文件操作临时对象。状态大小为 0、预算不明或余量不足时仅走轻量路径 |
-| 二进制保存或恢复期间 | `min(A) ≥ 32 MiB` | 单独统计，释放临时对象后恢复 64 MiB 常规下限 |
+[训练与量化](training/README.md) 优先使用已有授权题目、免费 Colab GPU 或已含额度。低价租卡和教师 API 只在有明确可用预算时启用。沿用 **新增实验费用总上限 ¥100**，汇总租卡与 API 的真实费用，按批预留。脚本预估值不能代替账单。当前未执行正式训练，未产生学科适配器。
 
-评估 `llama_state_seq_save_file` 和 `llama_state_seq_load_file` 的分片缓冲实现。文件格式与原始字节格式分开管理。[读取时传入 `tokens_out == nullptr`](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/src/llama-context.cpp#L4054-L4087) 只查询 token 数量。实际恢复须提供足够容量的非空缓冲，并检查读取结果。
+1. 首批计划 5,000 条，数理各 1,000、化生各 800、通用与工具解读各 700。分科抽查 10%，固定种子 720，查错后重新复核。仅将获准用于蒸馏的训练题发送给教师 API，开发与盲题留在本地。
+2. 先对 Qwen2.5 指令底座做 50 步 LoRA 小实验，rank 8、alpha 16、学习率 0.0001，目标 q_proj 和 v_proj。下一轮统一显式指定 `--length 2048`，与表端上下文选择分开。检查超长样本、峰值显存和开发集配对成绩。相对同配置的“基础模型 + 工具 + 知识库”，四科等权提升不足 5 个百分点时停止追加投入，通用和工具退化单独核查。
+3. 学科 LoRA 默认关闭。标准适配器通过基础模型摘要和科目唯一匹配，权重不超过 128 MiB，加载前需至少 `72 MiB + 2 × 文件大小` 余量。核对适配器 SHA、缩放和缓存隔离。缺失或不匹配时新题可回基础模型，旧题须恢复相同文件或重新作答。训练导出完成后仍须实机复测。
 
-### 生命周期与恢复
+### Qwen3.5 的张量兼容性
 
-```mermaid
-stateDiagram-v2
-    [*] --> Active: 前台分段解码
-    Active --> Inactive: 收到 inactive，停止发起新批次
-    Inactive --> Active: 当前微批次完成前重新激活，继续计算
-    Inactive --> Paused: 微批次结束，按内存与时间预算保存
-    Active --> Background: 收到 background
-    Inactive --> Background: 进入后台，停止发起二进制保存
-    Background --> Paused: 只做有界的轻量收尾
-    Active --> Paused: 应用计时截止或内存不足
-    Paused --> Active: 回到前台后继续，校验快照或重放轻量日志
-```
+[选定的两个 Unsloth GGUF](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/tree/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0) 的文件头均核到 18 层分立的 `attn_qkv`、`attn_gate`、`ssm_beta`、`ssm_alpha`。上游 [#32102](https://github.com/ggml-org/llama.cpp/pull/32102) 合入后，新生成的基座可能包含合并后的 `attn_qkv_gate`、`ssm_beta_alpha`。锁定版[转换器](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/conversion/qwen.py#L530-L555)跳过 LoRA 融合，[加载器](https://github.com/ggml-org/llama.cpp/blob/bbad387cf9a58ed19722e3a14ea7bdf35331f067/src/llama-adapter.cpp#L333-L375)按实际名称与尺寸匹配。该构建未采用 [#33869](https://github.com/ggml-org/llama.cpp/pull/33869) 的改动。
 
-前台分段可设置 20、60、120 秒的应用预算，记录实际选值。短题仍按 20.0 秒验收。应用随时可能被挂起，不能依赖后台回调保存最后一段内容。
-
-1. **缓存键**　绑定 `model_sha256`、`lora_sha256_and_scales`、`template_hash`、`llama_commit`、`n_ctx`、K/V 类型、`flash_attn_type`、`n_seq_max`、状态格式版本、实际前缀 token ID 序列摘要和长度。二进制续写另绑定构建标识、有效批次与线程参数、采样方式、精确位置及待解码 token。不同 ARM 构建隔离缓存。
-2. **先写后显**　在界面发布每个文本片段前，持久化对应 token 与显示边界。快照用同目录临时文件写入、`fsync`、原子 `rename` 提交。旧快照落后时用日志补齐。验收覆盖进程退出、崩溃和损坏回退，暂不评估掉电恢复。
-3. **恢复样本**　固定 10 题，每题设两个中断点。两条路径各做 20 个用例，与同配置的不间断运行对比。
-
-| 路径 | 验收要求 |
-| --- | --- |
-| 二进制状态 | **20/20** 成功恢复。快照已处理到第 k 个 token 时，送入尚未解码的第 k+1 个 token，后续贪心 token 须 100% 一致。跳过、降级和失败单列，均不计成功 |
-| 轻量文本与 token 日志 | **20/20** 保留所有已显示文本。记录重放后首次分叉位置和发生分叉的题目占比。批量预填充与逐个解码可能因浮点累加顺序产生不同后续输出 |
-
-## 5. 步骤 2b　模型横测与复验
-
-步骤 2a 全部门槛通过后，先在同一基准模型上比较默认指令集与 P1 实测支持的 ARM 构建。相同题集、模板、线程和缓存条件下成对记录耗时、内存、热状态与电量变化。若没有可验证的新特性，保留默认构建并说明原因。
-
-- 候选范围为 MNN-Pocket-0.3B Q4_1、Qwen3-0.6B Q4_K_M、Qwen3.5-0.8B Q3_K_M 与 Q4_K_M。记录模型文件摘要、模板、思考模式及其输出开销。
-- 从 512 token 起步，按余量扩展至 1,024 或 2,048。Qwen3-0.6B 跳过大于 1,024 的上下文与高风险未量化 KV 组合。可选线程为 1 或 2，`n_ubatch` 为 16 或 32，满足 `n_ubatch ≤ n_batch ≤ 128`。对跳过或不支持的组合记录原因。
-- 依据原始数据选定配置。若模型、指令集或运行参数有变化，按第 4 节完整复验入选配置。提交两阶段原始 JSON、校验结果和复验结论后，再决定是否进入步骤 3。
-
-## 6. 计划文件清单
-
-步骤 1 对应以下文件。目录树表示计划交付范围。
-
-```text
-AWAI/
-├── project.yml                             # XcodeGen、双端 Bundle ID、watchOS 26.0、arm64
-├── .github/workflows/
-│   └── stage1-probe.yml                    # 选定工具链，执行 P2 并输出 IPA
-├── iOSCompanion/
-│   ├── CompanionApp.swift                  # 生成测试文件、分块推送模型、分享导出文件
-│   ├── CompanionSessionManager.swift       # WCSession 发送队列与回传文件接收
-│   └── Info.plist                          # 文件共享与原位打开
-├── WatchApp/
-│   ├── AWAIApp.swift                       # 手表入口、scenePhase 与后台传输回调
-│   ├── Info.plist                          # WKApplication 与伴侣关联配置
-│   ├── Services/
-│   │   ├── WatchSessionService.swift       # 收件、空间检查、导出 JSON
-│   │   ├── LanDownloadService.swift        # 局域网后台下载与 SHA-256 校验
-│   │   ├── ProbeTelemetry.swift            # 系统信息、内存、换页、温度、电量和运行编号
-│   │   ├── SQLiteProbeService.swift        # 中文检索、排序与 FTS4 回退
-│   │   └── CheckpointStore.swift           # 轻量日志、原子快照与损坏回退
-│   └── Views/
-│       └── Stage1ProbeView.swift           # 设备探针、P2 结果关联、P8 台账与导出
-├── tools/
-│   ├── model_lan_server.py                 # Windows 局域网分发、HTTP Range 与带外摘要
-│   └── verify_exports.py                   # Windows 核验文件清单、题号与终态
-└── docs/
-    └── WINDOWS_SIDELOAD_GUIDE.md           # Apple Devices、免费安装、签名和跨日记录
-```
-
-手表端设置 `WKApplication = true`，将 `WKCompanionAppBundleIdentifier` 指向签名后的 iPhone Bundle ID。计划使用 `WKRunsIndependentlyOfCompanionApp = true`，验证在没有伴侣 App 的情况下能否完成首次导入与离线答题。Apple 的 [`NSAllowsLocalNetworking` 平台列表](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapptransportsecurity/nsallowslocalnetworking)未列出 watchOS，局域网传输能力由 P7 真机验证。
-
-步骤 1 通过后，步骤 2 计划增加 `scripts/build_llama_watchos.sh`、`Engine/WatchLlamaBridge.{h,mm}`、`Engine/module.modulemap`、`.github/workflows/stage2-benchmark-ipa.yml` 和 `WatchApp/Views/BenchmarkLabView.swift`。
-
-**修订依据**　v4 审核报告的 N1–N5 与第 3 节一般问题、v5 复核与步骤 2a 预登记建议，以及原计划的 v5 补充条款。
+因此每对基座与适配器都须先在同版本主机上校验张量名、形状和实际加载，在不加载与正常缩放之间做输出对照。现有 Qwen3.5 导出路径从固定的 BF16 GGUF 直接量化，保留张量布局，不合并适配器。若要改用融合后的基座，应另行验证在原始高精度模型中合并 LoRA 再量化的流程。现有合成 MNN 测试不能证明真实 Qwen3.5 学科 LoRA 兼容。

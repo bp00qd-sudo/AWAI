@@ -112,6 +112,15 @@ def validate(items, smoke, train=None, dev=None):
     return {"smoke": smoke, "subjects": stat}
 
 
+NUMERIC_TOOLS = frozenset({
+    "arithmetic", "linear", "product", "quotient", "energy", "velocity", "displacement",
+    "kinematics", "molar_mass", "moles", "concentration", "dilution", "stp_gas", "ph",
+    "gravity", "incline", "coulomb", "induction", "cutting_emf", "permutation",
+    "combination", "conditional_probability", "point_line_distance", "mark_recapture",
+    "photosynthesis", "energy_transfer",
+})
+
+
 def grade(r, result):
     if result["status"] != "complete":
         return 0
@@ -130,7 +139,7 @@ def grade(r, result):
                 value = match[1]
         value = re.sub(r"[,、\s]", "", value.upper())
         return int(sorted(value) == sorted(r["answer"]))
-    if result.get("tool") in ("arithmetic", "linear", "product", "quotient", "energy", "velocity", "molar_mass"):
+    if result.get("tool") in NUMERIC_TOOLS:
         value = value.rsplit("=", 1)[-1].removeprefix("计算结果为").strip()
     unit = unicodedata.normalize("NFKC", r.get("unit", ""))
     match = re.fullmatch(f"({NUMBER})\\s*{re.escape(unit)}", value)
@@ -164,6 +173,8 @@ def ask(r, args, core, engine):
 def run(args, items, config):
     require(args.engine and args.model or args.tools, "至少启用本地引擎或工具")
     require(bool(args.engine) == bool(args.model), "引擎和模型必须一起提供")
+    require(not args.lora or (args.engine and math.isfinite(args.lora_scale) and args.lora_scale != 0),
+            "启用 LoRA 需要引擎与非零缩放系数")
     require(not args.deep or args.engine, "深度模式需要引擎")
     require(0 < args.tokens < args.ctx and math.isfinite(args.seconds) and args.seconds > 0, "无效预算")
     hashes = {k: sha(v) for k, v in vars(args).items() if isinstance(v, Path) and k != "out"}
@@ -254,8 +265,9 @@ def main():
         for field in ("train","dev"):
             p.add_argument("--"+field,type=Path)
     p.add_argument("--out",type=Path,required=True)
-    for field in ("core","engine","model","index"):
+    for field in ("core","engine","model","index","lora"):
         p.add_argument("--"+field,type=Path)
+    p.add_argument("--lora-scale",type=float,default=1.0)
     for field in ("tools","knowledge","deep"):
         p.add_argument("--"+field,action="store_true")
     p.add_argument("--family",choices=["qwen25","mnn","qwen3","qwen35"])

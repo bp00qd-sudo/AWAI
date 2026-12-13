@@ -196,6 +196,45 @@ class ExportTests(unittest.TestCase):
         self.side.write_bytes(b'\xff')
         self.assertFalse(verify(self.path)['ok'])
 
+    def test_switches_and_recovery_protocols(self):
+        modes = ('math', 'physics', 'chemistry', 'biology', 'general')
+        pairs = [(a, b) for a in modes for b in modes if a != b]
+        sw_events = []
+        idx = 0
+        for r in range(1, 6):
+            for a, b in pairs:
+                idx += 1
+                item = f'SW{idx:03d}'
+                sw_events.append(dict(item_id=item, status='started', details={'from': a, 'to': b}))
+                sw_events.append(dict(item_id=item, status='completed',
+                                      details={'from': a, 'to': b, 'round': r, 'seconds': 0.42}))
+        rows = self.write(sw_events)
+        res = verify(self.path, switches=True)
+        self.assertTrue(res['ok'], res)
+        self.assertAlmostEqual(res['max_switch_seconds'], 0.42)
+        rows[-1]['details']['seconds'] = 5.01
+        self.publish(rows)
+        self.assertFalse(verify(self.path, switches=True)['ok'])
+
+        rc_events = []
+        for i in range(1, 21):
+            item = f'RC{i:02d}'
+            rc_events.append(dict(item_id=item, status='started', details={'point': (i - 1) % 2 + 1}))
+            rc_events.append(dict(item_id=item, status='completed',
+                                  details={'light_preserved': True,
+                                           'binary_status': 'skipped' if i == 20 else 'matched'}))
+        rows = self.write(rc_events)
+        res = verify(self.path, recovery=True)
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['recovery'], dict(light_preserved=20, binary_matched=19, binary_skipped=1, binary_diverged=0))
+        rows[-1]['details']['binary_status'] = 'diverged'
+        self.publish(rows)
+        self.assertFalse(verify(self.path, recovery=True)['ok'])
+        rows[-1]['details']['binary_status'] = 'matched'
+        rows[-1]['details']['light_preserved'] = False
+        self.publish(rows)
+        self.assertFalse(verify(self.path, recovery=True)['ok'])
+
 
 if __name__ == '__main__':
     unittest.main()

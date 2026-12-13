@@ -56,7 +56,7 @@ Int amount(const string &s, size_t &p) {
 Elements parse(const string &s, size_t &p, int depth=0) {
     require(depth<=6);
     Elements result;
-    while (p<s.size() && s[p]!=')') {
+    while (p<s.size() && s[p]!=')' && (depth>0 || (s[p]!='+' && s[p]!='=' && s[p]!='^'))) {
         Elements group;
         if (s[p]=='(') {
             ++p;
@@ -79,6 +79,42 @@ Elements parse(const string &s, size_t &p, int depth=0) {
     }
     require(!result.empty());
     return result;
+}
+
+Int parseCharge(const string &s, size_t &p) {
+    if (p >= s.size() || s[p] != '^') return 0;
+    ++p;
+    Int mag = 1;
+    if (p < s.size() && s[p] >= '0' && s[p] <= '9') {
+        require(s[p] != '0');
+        mag = s[p++] - '0';
+        require(p < s.size() && (s[p] == '+' || s[p] == '-'));
+    }
+    require(p < s.size() && (s[p] == '+' || s[p] == '-'));
+    char sign = s[p++];
+    return sign == '+' ? mag : -mag;
+}
+
+struct Species {
+    string formula;
+    Elements atoms;
+    Int charge = 0;
+};
+
+Species parseSpecies(const string &s, size_t &p) {
+    size_t start = p;
+    Species sp;
+    if (p + 3 <= s.size() && s.compare(p, 3, "e^-") == 0) {
+        p += 3;
+        sp.formula = "e^-";
+        sp.charge = -1;
+        return sp;
+    }
+    sp.atoms = parse(s, p);
+    sp.charge = parseCharge(s, p);
+    sp.formula = s.substr(start, p - start);
+    require(!sp.formula.empty());
+    return sp;
 }
 
 using Row=std::vector<Fraction>;
@@ -122,25 +158,26 @@ std::vector<Int> coefficients(Matrix m, size_t n) {
 
 Solution balance(const string &s) {
     try {
-        std::vector<string> formulas;
-        std::vector<Elements> parts;
+        std::vector<Species> parts;
         std::set<string> elements;
-        size_t start=0,left=0;
+        size_t p=0, left=0;
+        bool hasCharge=false;
+        require(!s.empty());
         for (;;) {
-            size_t end=s.find_first_of("+=",start);
-            string term=s.substr(start,end-start);
-            require(!term.empty() && parts.size()<12);
-            size_t p=0;
-            parts.push_back(parse(term,p));
-            require(p==term.size());
-            formulas.push_back(term);
-            for (auto &item : parts.back()) elements.insert(item.first);
-            if (end==string::npos) break;
-            if (s[end]=='=') {
+            require(parts.size()<12);
+            parts.push_back(parseSpecies(s,p));
+            if (parts.back().charge != 0) hasCharge = true;
+            for (auto &item : parts.back().atoms) elements.insert(item.first);
+            if (p == s.size()) break;
+            if (s[p] == '=') {
                 require(!left);
-                left=parts.size();
+                left = parts.size();
+                ++p;
+            } else {
+                require(s[p] == '+');
+                ++p;
             }
-            start=end+1;
+            require(p < s.size());
         }
         require(left && parts.size()>left);
         size_t n=parts.size();
@@ -148,8 +185,14 @@ Solution balance(const string &s) {
         for (auto &element : elements) {
             Row row;
             for (size_t j=0;j<n;++j)
-                row.emplace_back((j<left ? 1 : -1)*parts[j][element]);
+                row.emplace_back((j<left ? 1 : -1)*parts[j].atoms[element]);
             matrix.push_back(row);
+        }
+        if (hasCharge) {
+            Row chargeRow;
+            for (size_t j=0;j<n;++j)
+                chargeRow.emplace_back((j<left ? 1 : -1)*parts[j].charge);
+            matrix.push_back(chargeRow);
         }
         const auto coeff=coefficients(matrix,n);
         for (auto &row : matrix) {
@@ -161,9 +204,9 @@ Solution balance(const string &s) {
         for (size_t j=0;j<n;++j) {
             if (j) out+=j==left ? " → " : " + ";
             if (coeff[j]!=1) out+=std::to_string(coeff[j]);
-            out+=formulas[j];
+            out+=parts[j].formula;
         }
-        return {"balance",out+"。已核对各元素原子数守恒。"};
+        return {"balance",out+(hasCharge ? "。已核对各元素原子数与电荷守恒。" : "。已核对各元素原子数守恒。")};
     } catch (const Reject &) { return {}; }
 }
 

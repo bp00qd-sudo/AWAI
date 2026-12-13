@@ -25,7 +25,7 @@ BUNDLE = 'com.bp00qd.awai'
 RESOURCES = {
     'manifest.json': '41804d38977a15f489173901b1d05f574e855fd4506df14a045dfe8c5da80ce2',
     'benchmark.json': '443ee7a53ef3175f0e798fa3ea35ac062f656ce5d901502aa9d513861e4c6ccf',
-    'awai.sqlite': '4933ba00ccec81880f946927545cc415be973abfa4d1637148033279f5ca4188',
+    'awai.sqlite': 'e2d8e0447f14f61e6ef57e5a38abd648fed30c0d24f2a33400b41229beb71258',
 }
 
 
@@ -92,14 +92,15 @@ def inspect_knowledge(blob):
         db.execute('PRAGMA trusted_schema=OFF')
         db.execute('PRAGMA query_only=ON')
         require(db.execute('PRAGMA application_id').fetchone() == (0x41574149,) and
-                db.execute('PRAGMA user_version').fetchone() == (1,), 'wrong knowledge format')
+                db.execute('PRAGMA user_version').fetchone() == (2,), 'wrong knowledge format')
         require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'database integrity failed')
-        cards = db.execute('SELECT subject,terms,body FROM cards ORDER BY rowid').fetchall()
+        cards = db.execute('SELECT subject,chapter,terms,body FROM cards ORDER BY rowid').fetchall()
         require(content_digest(cards) == RESOURCES['awai.sqlite'], 'knowledge card content mismatch')
-        for subject, term in [('math','导数'), ('physics','洛伦'), ('chemistry','焓变'), ('biology','转录')]:
-            row = db.execute('SELECT bm25(cards) FROM cards WHERE subject=? AND cards MATCH ? LIMIT 1',
-                             (subject,term)).fetchone()
-            require(row and row[0] <= 0, f'FTS5 lookup failed for {subject}')
+        for subject, chapter, term in [('math','函数与导数','导数'), ('physics','磁场与电磁感应','洛伦'),
+                                       ('chemistry','反应热与化学平衡','焓变'), ('biology','遗传与进化','转录')]:
+            row = db.execute('SELECT bm25(cards) FROM cards WHERE subject=? AND chapter=? AND cards MATCH ? LIMIT 1',
+                             (subject,chapter,term)).fetchone()
+            require(row and row[0] <= 0, f'FTS5 lookup failed for {subject}/{chapter}')
         return len(cards)
 
 

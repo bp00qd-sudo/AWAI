@@ -23,7 +23,7 @@ cmake --build build/host --config Release --target awaicore awaihost
 python benchmarks/evaluate.py run benchmarks/smoke.jsonl --smoke --core build/host/core/libawaicore.so --tools --knowledge --engine build/host/libawaihost.so --model /path/to/model.gguf --out benchmarks/data/smoke02
 ```
 
-`--tools` 先尝试确定性求解，失败后才交给模型。`--knowledge` 允许为四科问题补充一条相关检索样例。默认使用 1,024 上下文、2 线程、F16 KV、256 个输出 token 和每题 120 秒软时限。可通过 `--ctx`、`--threads`、`--kv`、`--tokens`、`--seconds` 修改。KV 档位 0、1、2 分别代表 F16、F16 加 FA、Q8_0 加 FA。Qwen3 与 Qwen3.5 可以传 `--deep`，需至少 137 个输出 token。引擎每次完成微批次后检查时限。模型加载单列，各题独立且不复用前缀。
+`--tools` 先尝试确定性求解，失败后才交给模型。`--knowledge` 允许为四科问题补充一条相关检索样例。如需评测学科 LoRA，可追加 `--lora /path/to/adapter.gguf --lora-scale 1.0`。默认使用 1,024 上下文、2 线程、F16 KV、256 个输出 token 和每题 120 秒软时限。可通过 `--ctx`、`--threads`、`--kv`、`--tokens`、`--seconds` 修改。KV 档位 0、1、2 分别代表 F16、F16 加 FA、Q8_0 加 FA。Qwen3 与 Qwen3.5 可以传 `--deep`，需至少 137 个输出 token。引擎每次完成微批次后检查时限并检测重复/思考循环。模型加载单列，各题独立且不复用前缀。
 
 ## 盲测题目规范
 

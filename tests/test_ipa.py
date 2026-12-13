@@ -81,7 +81,7 @@ class VerifyIPATests(unittest.TestCase):
         for path in paths:
             r = checker.verify(path,SHA[:7])
             self.assertTrue(r['ok'],r)
-            self.assertEqual(r['cards'],48)
+            self.assertEqual(r['cards'],160)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(checker.main([str(self.base),'--revision',SHA]),0)
             self.assertEqual(checker.main([str(paths[0]),str(paths[1])]),0)

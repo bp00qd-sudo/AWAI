@@ -69,7 +69,7 @@ struct awai_engine {
     std::vector<llama_token> tokens;
     std::string answer;
     awai_metrics m{};
-    int capacity = 0, maxOutput = 0;
+    int capacity = 0, maxOutput = 0, answerStart = 0;
     uint64_t loadMin = UINT64_MAX;
 
     ~awai_engine() {
@@ -93,6 +93,7 @@ struct awai_engine {
         llama_batch_ext_clear(batch);
         tokens.clear();
         answer.clear();
+        answerStart = 0;
         const auto threads = m.threads;
         m = {};
         m.threads = threads;
@@ -119,12 +120,37 @@ struct awai_engine {
         const int n = llama_token_to_piece(vocab, id, piece, sizeof piece, 0, true);
         require(n >= 0, "无法解码文本片段。");
         if (m.thinking) {
-            if (std::string(piece, n) == "</think>") m.thinking = false;
+            if (std::string(piece, n) == "</think>") {
+                m.thinking = false;
+                answerStart = int(tokens.size()) + 1;
+            }
         } else {
             answer.append(piece, n);
         }
         tokens.push_back(id);
         ++m.generated;
+    }
+
+    bool hasRepetitionLoop() const {
+        const int base = m.thinking ? m.input_count : answerStart;
+        const int total = int(tokens.size());
+        const int len = total - base;
+        if (len < 8) return false;
+        bool same = true;
+        for (int i = 1; i < 8; ++i) {
+            if (tokens[total - 1 - i] != tokens[total - 1]) { same = false; break; }
+        }
+        if (same) return true;
+        for (int p = 2; p <= 32; ++p) {
+            const int need = p <= 4 ? p * 5 : std::max(24, p * 3);
+            if (len < need) continue;
+            bool match = true;
+            for (int i = 0; i < need - p; ++i) {
+                if (tokens[total - 1 - i] != tokens[total - 1 - p - i]) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
     }
 
     void configureSampler(int sampling, int count) {
@@ -172,6 +198,7 @@ struct awai_engine {
         m.processed = m.cached = cached;
         m.input_count = int(ids.size());
         m.thinking = sampling != 0;
+        answerStart = m.input_count;
         tokens = std::move(ids);
         answer.clear();
         configureSampler(sampling, count);
@@ -190,12 +217,13 @@ struct awai_engine {
             llama_set_n_threads(ctx, threads, threads);
             m.threads = threads;
         }
-        if (m.thinking && (finish || maxOutput - m.generated <= 136)) {
+        if (m.thinking && (finish || m.loop_detected || maxOutput - m.generated <= 136)) {
             const auto close = tokenize("</think>\n\n");
             require(int(close.size()) + 128 <= maxOutput - m.generated, "无法保留完整答案空间。");
             for (auto t : close) append(t);
             m.thinking = false;
             m.forced_end = true;
+            answerStart = int(tokens.size());
         }
         const int total = int(tokens.size());
         const int end = std::min(m.processed + batchSize, total);
@@ -214,6 +242,10 @@ struct awai_engine {
         require(token != LLAMA_TOKEN_NULL, "采样失败。");
         if (llama_vocab_is_eog(vocab, token)) return 1;
         append(token);
+        if (hasRepetitionLoop()) {
+            m.loop_detected = true;
+            if (!m.thinking) return 3;
+        }
         return m.generated >= maxOutput ? 2 : 0;
     }
 };
@@ -334,25 +366,33 @@ bool awai_start(awai_engine *e, const char *prompt, int32_t maxOut, int32_t samp
 
 bool awai_tool_grammar(awai_engine *e, const char *subject) try {
     require(e && subject && e->sampler && !e->m.thinking && !e->m.generated, "工具请求无效。");
-    // Each model can select one operation from its subject or decline the call.
-    // Parameter values must still pass SharedCore validation after parsing.
+    // Each model can select one JSON-typed operation from its subject or decline.
+    // Parameter values must still pass SharedCore validation after JSON parsing.
     const std::string mode(subject);
     const char *rules = nullptr;
     if (mode == "math") {
-        rules = R"gbnf(root ::= "none" | "calc:" [0-9x.+*/=()^-]+
+        rules = R"gbnf(root ::= "{\"tool\":\"none\"}" | "{\"tool\":\"calc\",\"input\":\"" expr "\"}" | "{\"tool\":\"deriv\",\"input\":\"" expr "\"}" | "{\"tool\":\"sys\",\"input\":\"" syseq ";" syseq (";" syseq)? "\"}" | "{\"tool\":\"seq\",\"kind\":\"" ("ap" | "gp") "\",\"a1\":" num ",\"step\":" num ",\"n\":" uint "}" | "{\"tool\":\"prob\",\"op\":\"" ("A" | "C") "\",\"n\":" uint ",\"k\":" uint "}" | "{\"tool\":\"ellipse\",\"a\":" num ",\"b\":" num "}"
+expr ::= [0-9a-zA-Z.+*/=()^,-]+
+syseq ::= [0-9xyz.+*=-]+
+uint ::= "0" | [1-9] [0-9]*
+num ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)?
 )gbnf";
     } else if (mode == "physics") {
-        rules = R"gbnf(root ::= "none" | "force:m=" num ",a=" num ",F=?" | "current:U=" num ",R=" num ",I=?" | "energy:m=" num ",v=" num ",Ek=?"
-num ::= "-"? [0-9]+ ("." [0-9]+)?
+        rules = R"gbnf(root ::= "{\"tool\":\"none\"}" | "{\"tool\":\"force\",\"m\":" num ",\"a\":" num "}" | "{\"tool\":\"ohm\",\"U\":" num ",\"R\":" num "}" | "{\"tool\":\"energy\",\"m\":" num ",\"v\":" num "}" | "{\"tool\":\"circuit\",\"mode\":\"" ("series" | "parallel") "\",\"R1\":" num ",\"R2\":" num ",\"U\":" num "}" | "{\"tool\":\"horizontal\",\"v0\":" num ",\"h\":" num ",\"g\":" num "}" | "{\"tool\":\"incline\",\"theta\":" num ",\"mu\":" num ",\"g\":" num "}" | "{\"tool\":\"closed\",\"E\":" num ",\"r\":" num ",\"R\":" num "}" | "{\"tool\":\"lorentz\",\"m\":" num ",\"v\":" num ",\"q\":" num ",\"B\":" num "}"
+num ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ("e" ("-" | "+")? [0-9]+)?
 )gbnf";
     } else if (mode == "chemistry") {
-        rules = R"gbnf(root ::= "none" | "balance:" side "=" side | "mass:" formula
-side ::= formula ("+" formula)*
+        rules = R"gbnf(root ::= "{\"tool\":\"none\"}" | "{\"tool\":\"balance\",\"eq\":\"" side "=" side "\"}" | "{\"tool\":\"mass\",\"formula\":\"" formula "\"}" | "{\"tool\":\"moles\",\"m\":" num ",\"M\":" num "}" | "{\"tool\":\"dilute\",\"c1\":" num ",\"V1\":" num ",\"V2\":" num "}" | "{\"tool\":\"stp\",\"n\":" num "}"
+side ::= species ("+" species)*
+species ::= "e^-" | formula ("^" [1-9]? ("+" | "-"))?
 formula ::= [A-Z] [A-Za-z0-9()]*
+num ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)?
 )gbnf";
     } else if (mode == "biology") {
-        rules = R"gbnf(root ::= "none" | "cross:" pair "*" pair
+        rules = R"gbnf(root ::= "{\"tool\":\"none\"}" | "{\"tool\":\"cross\",\"p1\":\"" pair "\",\"p2\":\"" pair "\"}" | "{\"tool\":\"dihybrid\",\"p1\":\"" quad "\",\"p2\":\"" quad "\"}" | "{\"tool\":\"capture\",\"M\":" num ",\"n\":" num ",\"m\":" num "}" | "{\"tool\":\"transfer\",\"prev\":" num ",\"next\":" num "}"
 pair ::= [A-Za-z] [A-Za-z]
+quad ::= [A-Za-z] [A-Za-z] [A-Za-z] [A-Za-z]
+num ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)?
 )gbnf";
     }
     require(rules, "该模式没有工具模板。");

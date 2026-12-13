@@ -26,7 +26,7 @@ class KnowledgeTests(unittest.TestCase):
             with SOURCE.open(encoding="utf8",newline="") as f, p.open("w",encoding="utf8",newline="") as out:
                 csv.writer(out).writerows(csv.reader(f,delimiter="\t"))
             result = build(p,db,CORE)
-            self.assertEqual(result["subjects"],dict.fromkeys(["math","physics","chemistry","biology"],12))
+            self.assertEqual(result["subjects"],dict.fromkeys(["math","physics","chemistry","biology"],40))
             if not CORE:
                 return
             self.assertTrue(CORE.call("awai_open_knowledge",str(db))["ok"])
@@ -37,6 +37,11 @@ class KnowledgeTests(unittest.TestCase):
                     hit=CORE.call("awai_search",s,q)
                     self.assertEqual(hit["source"],"external")
                     self.assertIn(snippet,hit["answer"])
+                    self.assertTrue(hit["hits"][0].get("chapter"))
+                chap_hit = CORE.call("awai_search","math/解析几何","离心率")
+                self.assertTrue(chap_hit["ok"])
+                self.assertEqual(chap_hit["hits"][0]["chapter"],"解析几何")
+                self.assertFalse(CORE.call("awai_search","math/概率统计","离心率")["ok"])
                 self.assertFalse(CORE.call("awai_search","math","洛伦兹力")["ok"])
                 self.assertEqual(CORE.call("awai_search","math","判别式")["source"],"builtin")
             finally:

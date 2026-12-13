@@ -2,6 +2,8 @@
 # macOS ships Bash 3.2, whose nounset rejects empty array expansion.
 set -eo pipefail
 variant=${1:-probe}
+arm_arch=${2:-}
+if [[ "$arm_arch" == baseline ]]; then arm_arch=""; fi
 mkdir -p build/{lib,reports} artifacts
 xcrun swiftc WatchApp/PaperMath.swift tests/PaperMathTests.swift -o build/check-paper-math
 build/check-paper-math
@@ -20,7 +22,9 @@ if [[ "$variant" == engine ]]; then
   mkdir -p build/llama
   curl -fLsS --retry 3 "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/$pin" | tar xz -C build/llama --strip-components=1
   cmake -S Engine -B build/engine "${arch[@]}" -DLLAMA_SOURCE_DIR="$PWD/build/llama" \
+    -DGGML_CPU_ARM_ARCH="$arm_arch" \
     -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_CPU_KLEIDIAI=OFF -DLLAMA_BUILD_MTMD=OFF
+  printf 'GGML_CPU_ARM_ARCH=%s\n' "$arm_arch" > build/reports/arm-build.txt
   if grep -E -- '-m(cpu|arch)=native' build/engine/compile_commands.json; then exit 1; fi
   cmake --build build/engine --target awaiengine -j 3
   flags+=(AWAI_C_FLAGS=AWAI_ENGINE=1 AWAI_SWIFT_FLAGS=AWAI_ENGINE

@@ -1,8 +1,8 @@
 """Offline integration checks against the host build and the pinned MNN GGUF."""
 import argparse
 import ctypes as c
+import json
 from pathlib import Path
-import re
 import struct
 import sys
 import tempfile
@@ -89,22 +89,30 @@ def main():
         check(not grammar(ctx, b"general"), "Grammar leaked into general mode")
         print("Shared prefix tokens:", engine.stats(ctx).cached)
         calls = {
-            "math": ("calc:x^2-5x+6=0", r"calc:[0-9x.+*/=()^-]+"),
-            "physics": ("force:m=2,a=3,F=?", r"(force|current|energy):[a-zA-Z0-9.,=?-]+"),
-            "chemistry": ("mass:CaCO3", r"(mass|balance):[A-Za-z0-9+=()]+"),
-            "biology": ("cross:Aa*Aa", r"cross:[A-Za-z]{2}\*[A-Za-z]{2}"),
+            "math": ('{"tool":"calc","input":"x^2-5x+6=0"}', {"none", "calc", "deriv", "sys", "seq", "prob", "ellipse"}),
+            "physics": ('{"tool":"force","m":2,"a":3}', {"none", "force", "ohm", "energy", "circuit", "horizontal", "incline", "closed", "lorentz"}),
+            "chemistry": ('{"tool":"mass","formula":"CaCO3"}', {"none", "balance", "mass", "moles", "dilute", "stp"}),
+            "biology": ('{"tool":"cross","p1":"Aa","p2":"Aa"}', {"none", "cross", "dihybrid", "capture", "transfer"}),
         }
-        for subject, (example, pattern) in calls.items():
-            begin("准确复制这一行，不要解释或添加标点。\n" + example)
+        for subject, (example, tools) in calls.items():
+            begin("准确复制下面这行 JSON，不要解释或添加其他字符。\n" + example)
             check(grammar(ctx, subject.encode()), engine.error())
             state = run()
             response = engine.answer(ctx).decode()
             check(state == 1, f"{subject} did not finish its grammar-constrained reply")
-            check(response == "none" or re.fullmatch(pattern, response), f"{subject} invalid reply {response!r}")
-            print("Grammar", subject, response)
+            parsed = json.loads(response)
+            check(isinstance(parsed, dict) and parsed.get("tool") in tools, f"{subject} invalid reply {response!r}")
+            print("Grammar JSON", subject, response)
+        begin("请持续重复输出同一汉字，不要停止：哈哈哈哈哈哈哈哈")
+        loop_state = run(64)
+        loop_stats = engine.stats(ctx)
+        print("Repetition probe status:", loop_state, "loop_detected:", loop_stats.loop_detected, "generated:", loop_stats.generated)
+        if loop_state == 3:
+            check(loop_stats.loop_detected, "State 3 without loop_detected flag")
         begin("一小时有多少分钟？")
         run()
         check(bool(engine.answer(ctx)), "No free-form reply after using a grammar")
+        check(not engine.stats(ctx).loop_detected, "False positive loop on short factual answer")
         print("Free-form generation restored")
         check(not active(ctx), "Unexpected adapter on the baseline")
         with tempfile.TemporaryDirectory() as folder:

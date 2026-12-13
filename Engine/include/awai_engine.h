@@ -12,7 +12,7 @@ typedef struct {
     int32_t input_count, generated, cached, processed, threads;
     uint64_t available_min;
     double prefill_ms, eval_ms;
-    bool thinking, forced_end;
+    bool thinking, forced_end, loop_detected;
 } awai_metrics;
 
 // kv: 0 = F16, 1 = F16+FA, 2 = Q8_0+FA.
@@ -31,7 +31,7 @@ bool awai_start(awai_engine * engine, const char * prompt, int32_t max_output,
                 int32_t sampling, bool reuse, const int32_t * resume, int32_t count);
 // Optional GBNF sampler for a NEW tool request. Never pass user-authored grammars.
 bool awai_tool_grammar(awai_engine * engine, const char * subject);
-// One microbatch at most. 0 = more, 1 = EOG, 2 = budget exhausted, -1 = error.
+// One microbatch at most. 0 = more, 1 = EOG, 2 = budget exhausted, 3 = repetition loop, -1 = error.
 int32_t awai_step(awai_engine * engine, int32_t threads, bool finish_thinking);
 awai_metrics awai_stats(const awai_engine * engine);
 const int32_t * awai_output(const awai_engine * engine);

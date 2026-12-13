@@ -28,8 +28,8 @@ def trial(e, mode):
     stats = e.stats(e.ctx)
     answer = e.answer(e.ctx).decode().strip()
     print(mode, "generated", stats.generated, "forced_end", stats.forced_end,
-          "status", code, "answer", repr(answer))
-    if (code != 1 or stats.thinking or not answer or '<think>' in answer or '</think>' in answer
+          "loop_detected", stats.loop_detected, "status", code, "answer", repr(answer))
+    if (code != 1 or stats.thinking or stats.loop_detected or not answer or '<think>' in answer or '</think>' in answer
             or stats.generated > limit or (mode == 'skip' and not stats.forced_end)):
         raise RuntimeError("Qwen3 answer did not end cleanly in " + mode)
 

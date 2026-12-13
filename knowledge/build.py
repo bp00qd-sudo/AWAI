@@ -57,14 +57,19 @@ def cards(path, core):
     seen = set()
     with path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f, delimiter="\t" if path.suffix.lower()==".tsv" else ",", strict=True)
-        if reader.fieldnames != ["subject", "keywords", "body"]:
-            raise ValueError("表头应为 subject、keywords、body")
+        has_chapter = reader.fieldnames == ["subject", "chapter", "keywords", "body"]
+        if not has_chapter and reader.fieldnames != ["subject", "keywords", "body"]:
+            raise ValueError("表头应为 subject、chapter、keywords、body 或 subject、keywords、body")
         for line, row in enumerate(reader,2):
             if None in row or not all(row.values()):
                 raise ValueError(f"第 {line} 行列数错误或存在空字段")
-            subject, keywords, body = (s.strip() for s in row.values())
-            text = keywords + " " + body
+            subject = row["subject"].strip()
+            chapter = row["chapter"].strip() if has_chapter else ""
+            keywords = row["keywords"].strip()
+            body = row["body"].strip()
+            text = (chapter + " " if chapter else "") + keywords + " " + body
             if (subject not in ("math","physics","chemistry","biology") or
+                (has_chapter and (not chapter or len(chapter.encode())>128)) or
                 not keywords or not body or len(body.encode())>2048 or len(text.encode())>4096 or
                 any(mark in text.lower() for mark in ("\0","<|","<think>","</think>"))):
                 raise ValueError(f"第 {line} 行内容或长度错误")
@@ -75,7 +80,7 @@ def cards(path, core):
             indexed = terms(text)
             if not indexed or (core and core.call("awai_index_terms",text)["answer"] != indexed):
                 raise ValueError(f"第 {line} 行没有词条或分词不一致")
-            yield subject, indexed, body
+            yield subject, chapter, indexed, body
 
 
 def build(source, output, core=None):
@@ -89,13 +94,13 @@ def build(source, output, core=None):
         with closing(sqlite3.connect(tmp)) as db:
             db.executescript("""
                 PRAGMA application_id=0x41574149;
-                PRAGMA user_version=1;
+                PRAGMA user_version=2;
                 PRAGMA journal_mode=DELETE;
-                CREATE VIRTUAL TABLE cards USING fts5(subject UNINDEXED, terms, body UNINDEXED,
+                CREATE VIRTUAL TABLE cards USING fts5(subject UNINDEXED, chapter UNINDEXED, terms, body UNINDEXED,
                                                     tokenize='unicode61', detail=column);
             """)
             for card in cards(source,core):
-                db.execute("INSERT INTO cards VALUES (?,?,?)",card)
+                db.execute("INSERT INTO cards VALUES (?,?,?,?)",card)
                 counts[card[0]] += 1
             if not counts:
                 raise ValueError("知识库没有条目")

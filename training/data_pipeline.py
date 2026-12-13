@@ -1,6 +1,7 @@
 """Local study-data checks and optional, explicitly enabled Chat Completions requests."""
 import argparse
 from collections import Counter, defaultdict
+import ctypes as c
 from hashlib import sha256
 import json
 import math
@@ -151,6 +152,38 @@ def distill(rows, path, limit, reserve, budget, execute=False):
     write_rows(path, (ask(row, model, base, key) for row in batch))
 
 
+def verify_with_core(rows, core_path):
+    """Cross-check deterministic tool rows against SharedCore (v7.2 §6.2)."""
+    lib = c.CDLL(str(Path(core_path).resolve()))
+    solve = lib.awai_solve
+    solve.argtypes, solve.restype = [c.c_char_p, c.c_char_p], c.c_void_p
+    free = lib.awai_free
+    free.argtypes, free.restype = [c.c_void_p], None
+    checked = 0
+    for row in rows:
+        expr = row.get("tool_input")
+        if not expr:
+            continue
+        mode = row.get("tool_subject") or ("math" if row["subject"] == "tool" else row["subject"])
+        raw = solve(mode.encode(), str(expr).encode())
+        if not raw:
+            raise RuntimeError("SharedCore allocation failure")
+        try:
+            res = json.loads(c.string_at(raw))
+        finally:
+            free(raw)
+        if not res.get("ok"):
+            raise ValueError(f"{row['id']} 确定性计算校验失败: {expr}")
+        snippet = row.get("expected_snippet")
+        if snippet:
+            if snippet not in res["answer"]:
+                raise ValueError(f"{row['id']} 求解结果不含预期片段 {snippet!r}")
+            if row.get("answer") and snippet not in row["answer"]:
+                raise ValueError(f"{row['id']} 教师答案与程序计算不一致，缺少 {snippet!r}")
+        checked += 1
+    return checked
+
+
 def package(rows, dev, reviews, output):
     verify_audit(rows, reviews)
     output = Path(output)
@@ -174,11 +207,15 @@ def main():
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--budget-cny", type=float)
     p.add_argument("--reserve-cny", type=float)
+    p.add_argument("--core", type=Path, help="optional SharedCore DLL/SO for programmatic calculation check")
     p.add_argument("--execute", action="store_true", help="send training questions to the configured provider")
     a = p.parse_args()
     rows = load(a.train, answers=a.action in ("sample", "prepare"))
     dev = load(a.dev, answers=a.action == "prepare")
     check_splits(dict(blind=load(a.blind), dev=dev, train=rows))
+    if a.core:
+        n_checked = verify_with_core(rows + dev, a.core)
+        print("程序计算核验通过", n_checked, "条")
     print("通过题面检查，训练分布", dict(Counter(r["subject"] for r in rows)))
     if a.action == "check":
         return
