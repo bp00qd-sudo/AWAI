@@ -7,10 +7,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'benchmarks'))
 from host import Core, Engine  # noqa: E402
 
 
-def quick_math(e, user_turn):
+def quick_math(e, user_turn, limit=96):
     prompt = ("<|im_start|>system\n请用中文简答，先给结论。条件不足请说明。高考数学。检查定义域与解，列关键算式。<|im_end|>\n"
               f"<|im_start|>user\n{user_turn}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
-    if not e.start(e.ctx, prompt.encode(), 96, 0, False, None, 0):
+    if not e.start(e.ctx, prompt.encode(), limit, 0, False, None, 0):
         raise RuntimeError(e.error().decode())
     for _ in range(256):
         code = e.step(e.ctx, 2, False)
@@ -45,8 +45,10 @@ def check_rag_gating(e, core_path, index_path):
     if not hit.get('ok') or not hits or hits[0].get('bm25', 0) > -4.5:
         raise RuntimeError(f"Expected strong ellipse hit, got {hit!r}")
     user_turn = f"题目：{ellipse_q}\n参考知识（仅作提示，无关请忽略，只解原题）：{hit['answer'][:120]}"
-    ans = quick_math(e, user_turn)
+    ans = quick_math(e, user_turn, limit=192)
     print("rag_ellipse", repr(ans))
+    if '0.8' not in ans and '4/5' not in ans and r'\frac{4}{5}' not in ans:
+        raise RuntimeError(f"Qwen3 missed ellipse answer: {ans!r}")
 
 
 def trial(e, mode):
