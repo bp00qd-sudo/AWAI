@@ -62,7 +62,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           tar.exe -xzf build/llama.tar.gz -C build/llama --strip-components=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake -S benchmarks -B build/host -DCMAKE_BUILD_TYPE=Release -DLLAMA_SOURCE_DIR="$PWD/build/llama"
+          cmake -S benchmarks -B build/host -DCMAKE_BUILD_TYPE=Release -DLLAMA_SOURCE_DIR="$PWD/build/llama" `
+            -DGGML_NATIVE=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_SSE42=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build/host --config Release --target awaicore awaihost --parallel 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

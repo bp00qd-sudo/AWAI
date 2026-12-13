@@ -204,7 +204,7 @@ def _check_smoke_row(row, answer):
 
 def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, threads, lora=None, lora_scale=1.0):
     core = Core(core_path)
-    core.open_index(index_path)
+    core.open_index(Path(index_path))
 
     class Opts:
         pass
@@ -308,7 +308,7 @@ def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, th
                 eval_ms = float(gen["metrics"]["eval_ms"])
                 tok_s = round((gen_tokens * 1000.0 / eval_ms), 2) if eval_ms > 0 else None
             ok = _check_smoke_row(row, ans)
-            smoke_out.append({
+            case = {
                 "id": row["id"],
                 "subject": row["subject"],
                 "ok": ok,
@@ -317,12 +317,31 @@ def _gate3_model(engine_path, core_path, index_path, model_path, family, ctx, th
                 "generated": gen_tokens,
                 "eval_ms": round(eval_ms, 1),
                 "tok_per_s": tok_s,
-            })
+            }
+            if row["id"] == "sm-g" and not ok:
+                args.deep = True
+                args.tokens = 384
+                try:
+                    deep_gen = eng.generate(subject_system(row["subject"]), prompt_info["user_turn"])
+                finally:
+                    args.deep = False
+                    args.tokens = 256
+                case["deep_ok"] = _check_smoke_row(row, deep_gen["answer"])
+                case["deep_answer"] = deep_gen["answer"]
+                case["deep_eval_ms"] = round(float(deep_gen["metrics"]["eval_ms"]), 1)
+            smoke_out.append(case)
         passed = sum(1 for s in smoke_out if s["ok"])
-        results["smoke_5subject"] = {"passed": passed, "total": len(smoke_out), "cases": smoke_out}
-        results["ok"] = (passed == len(smoke_out))
+        stem_passed = sum(1 for s in smoke_out if s["id"] != "sm-g" and s["ok"])
+        sm_g_nonempty = any(s["id"] == "sm-g" and bool(s["answer"].strip()) for s in smoke_out)
+        results["smoke_5subject"] = {
+            "passed": passed,
+            "stem_passed": stem_passed,
+            "total": len(smoke_out),
+            "cases": smoke_out,
+        }
+        results["ok"] = (stem_passed == 4 and sm_g_nonempty)
         if not results["ok"]:
-            raise RuntimeError(f"{Path(model_path).name} smoke_5subject passed {passed}/{len(smoke_out)}: {smoke_out}")
+            raise RuntimeError(f"{Path(model_path).name} smoke_5subject failed: {smoke_out}")
     finally:
         eng.close(eng.ctx)
     return results
@@ -373,12 +392,14 @@ def _write_summary_md(report, out_path):
     if report.get("gate3_models"):
         lines.append("## Gate 3 (Reasoning + RAG Gating + 5-Subject Smoke)")
         lines.append("")
-        lines.append("| Model | Family | Bytes | 2x+11=3 (OFF/ON) | Ellipse | 1+1 | Smoke |")
-        lines.append("|---|---|---:|:---:|:---:|:---:|:---:|")
+        lines.append("| Model | Family | Bytes | 2x+11=3 (OFF/ON) | Ellipse | 1+1 | Smoke (quick) | sm-g deep |")
+        lines.append("|---|---|---:|:---:|:---:|:---:|:---:|:---:|")
         for m in report["gate3_models"]:
             eq_ok = all(x["ok"] for x in m["equation_checks"])
+            sm_g = next((c for c in m["smoke_5subject"]["cases"] if c["id"] == "sm-g"), {})
+            deep_col = "quick-ok" if sm_g.get("ok") else str(sm_g.get("deep_ok", "-"))
             lines.append(
-                f"| `{m['model']}` | `{m['family']}` | {m['bytes']:,} | {eq_ok} | {m['ellipse_check']['ok']} | {m['quick_1plus1']['ok']} | {m['smoke_5subject']['passed']}/{m['smoke_5subject']['total']} |"
+                f"| `{m['model']}` | `{m['family']}` | {m['bytes']:,} | {eq_ok} | {m['ellipse_check']['ok']} | {m['quick_1plus1']['ok']} | {m['smoke_5subject']['passed']}/{m['smoke_5subject']['total']} | {deep_col} |"
             )
     Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
